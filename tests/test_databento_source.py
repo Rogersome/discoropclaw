@@ -20,14 +20,16 @@ def ns(ts):
     return int(ts) * 10 ** 9
 
 
-def store(schema, records, symbols):
-    """A DBNStore exactly as the SDK would return it, built from records."""
+def store(schema, records, symbols, all_symbols=False):
+    """A DBNStore exactly as the SDK would return it, built from records. An ALL_SYMBOLS request comes
+    back with no symbol mappings in its metadata, as Databento sends it."""
     iid = {s: 1000 + i for i, s in enumerate(symbols)}
     d0, d1 = dt.date(2026, 1, 1), dt.date(2027, 1, 1)
-    maps = [NS(raw_symbol=s, intervals=[NS(start_date=d0, end_date=d1, symbol=str(iid[s]))]) for s in symbols]
+    maps = [] if all_symbols else [NS(raw_symbol=s, intervals=[NS(start_date=d0, end_date=d1, symbol=str(iid[s]))])
+                                   for s in symbols]
     meta = dbn.Metadata(dataset="EQUS.MINI", start=ns(1.7e9), stype_in=dbn.SType.RAW_SYMBOL,
-                        stype_out=dbn.SType.INSTRUMENT_ID, schema=schema, symbols=list(symbols), end=ns(1.9e9),
-                        mappings=maps)
+                        stype_out=dbn.SType.INSTRUMENT_ID, schema=schema,
+                        symbols=["ALL_SYMBOLS"] if all_symbols else list(symbols), end=ns(1.9e9), mappings=maps)
     buf = io.BytesIO()
     buf.write(bytes(meta))
     for r in records(iid):
@@ -64,12 +66,13 @@ def utc_midnight(d):
 class FakeClient:
     """Answers get_range from fixtures, prices every request, records calls."""
 
-    def __init__(self, cost=0.5):
-        self.cost, self.calls, self.cost_calls = cost, [], 0
+    def __init__(self, cost=0.5, resolve_works=True):
+        self.cost, self.calls, self.cost_calls, self.resolve_works, self.resolve_calls = cost, [], 0, resolve_works, []
         daily = [(s, utc_midnight(d), 10, 11, 9, 10 + i * 0.1, 1e6) for s in ("SPY", "AAA", "OLD") for i, d in enumerate(DATES)
                  if not (s == "OLD" and d > "2026-12-02")]
         self.fixtures = {
-            "ohlcv-1d": store(dbn.Schema.OHLCV_1D, ohlcv(dbn.RType.OHLCV_1D, daily), ["SPY", "AAA", "OLD"]),
+            "ohlcv-1d": store(dbn.Schema.OHLCV_1D, ohlcv(dbn.RType.OHLCV_1D, daily), ["SPY", "AAA", "OLD"],
+                              all_symbols=True),
             # SPY hourly: Dec 3 is a half day (nothing after 13:00)
             "ohlcv-1h": store(dbn.Schema.OHLCV_1H, ohlcv(dbn.RType.OHLCV_1H, [
                 ("SPY", ny_ts(d, f"{h:02d}:00"), 1, 1, 1, 1, 0 if (d == "2026-12-03" and h >= 13) else 1000)
@@ -86,6 +89,8 @@ class FakeClient:
         self.definitions = pd.DataFrame({"raw_symbol": ["SPY", "AAA", "OLD"], "cfi": ["CEOGEU", "ESVUFR", "ESVUFR"],
                                          "security_type": ["", "", ""], "exchange": ["ARCX", "XNAS", "XNYS"]})
         self.timeseries = NS(get_range=self._get_range)
+        self.symbology = NS(resolve=self._resolve)
+        self.names = {1000: "SPY", 1001: "AAA", 1002: "OLD"}  # instrument ids of the daily fixture
         self.available_end = "2026-12-05T00:00:00+00:00"  # like EQUS.SUMMARY on a weekend: through Friday
         self.metadata = NS(get_cost=self._get_cost, get_dataset_range=self._range,
                            list_schemas=lambda ds: ["ohlcv-1d", "ohlcv-1m", "ohlcv-1h", "bbo-1m", "definition"])
@@ -93,6 +98,16 @@ class FakeClient:
     def _range(self, dataset):
         return {"start": "2026-01-01T00:00:00+00:00", "end": self.available_end,
                 "schema": {"ohlcv-1d": {"start": "2026-01-01T00:00:00+00:00", "end": self.available_end}}}
+
+    def _resolve(self, dataset, symbols, stype_in, stype_out, start_date, end_date=None):
+        self.resolve_calls.append(dict(symbols=list(symbols), stype_in=str(stype_in), start_date=str(start_date),
+                                       end_date=str(end_date)))
+        if not self.resolve_works or "ALL_SYMBOLS" in symbols:
+            raise RuntimeError("400 symbology_invalid_request")
+        return {"result": {s: [{"d0": "2026-01-01", "d1": "2027-01-01", "s": self.names[int(s)]}] for s in symbols},
+                "symbols": list(symbols), "stype_in": str(stype_in), "stype_out": str(stype_out),
+                "start_date": str(start_date), "end_date": str(end_date), "partial": [], "not_found": [],
+                "message": "OK", "status": 0}
 
     def _get_cost(self, **p):
         self.cost_calls += 1
@@ -104,6 +119,11 @@ class FakeClient:
             raise RuntimeError("422 data_end_after_available_end")  # what Databento does
         if p["schema"] == "definition":
             return NS(to_df=lambda: self.definitions)
+        if p["schema"] == "ohlcv-1d":
+            import warnings
+            from databento.common.error import BentoWarning
+            warnings.warn(BentoWarning("The streaming request contained one or more days which have reduced "
+                                          "quality: 2026-12-02 (degraded). See: https://databento.com/docs"))
         return self.fixtures[p["schema"]]
 
 
@@ -195,4 +215,35 @@ def test_requests_are_trimmed_to_the_published_range(tmp_path):
     p.day_data(["AAA"], "2026-12-04")  # Friday's 04:00-20:00 New York window ends after 00:00 UTC: trimmed
     minute_call = next(x for x in c.calls if x["schema"] == "ohlcv-1m")
     assert minute_call["end"] == "2026-12-05T00:00:00Z"
-    assert not any(path.name for path in (tmp_path / "cache" / "minute").glob("*.json.gz"))  # trimmed: not cached
+    # what was published is final: a second run downloads nothing
+    c2 = FakeClient()
+    p2 = provider(tmp_path, client=c2)
+    p2.sessions("2026-11-30", "2026-12-05")
+    p2.day_data(["AAA"], "2026-12-04")
+    assert not any(x["schema"] in ("ohlcv-1d", "ohlcv-1m") for x in c2.calls)
+
+
+def test_all_symbols_response_is_named_by_symbology(tmp_path):
+    """Databento sends no symbol mappings with an ALL_SYMBOLS request: the instrument ids are named
+    with symbology.resolve (instrument_id -> raw_symbol) after the ALL_SYMBOLS lookup is refused."""
+    c = FakeClient()
+    p = provider(tmp_path, client=c)
+    p.sessions("2026-11-30", "2026-12-04")
+    assert set(p.daily_bars(["SPY", "AAA", "OLD"], "2026-11-30", "2026-12-04")) == {"SPY", "AAA", "OLD"}
+    by_id = next(x for x in c.resolve_calls if x["stype_in"] == "instrument_id")
+    assert sorted(by_id["symbols"]) == ["1000", "1001", "1002"]
+    assert (by_id["start_date"], by_id["end_date"]) == ("2026-11-30", "2026-12-05")
+    assert any("2026-12-02 (degraded)" in n for n in p.notes)  # the SDK warning lands in the report notes
+
+
+def test_paid_download_is_kept_when_naming_fails(tmp_path):
+    c = FakeClient(resolve_works=False)
+    p = provider(tmp_path, client=c)
+    with pytest.raises(RuntimeError, match="without symbol names"):
+        p.sessions("2026-11-30", "2026-12-04")
+    assert list((tmp_path / "cache" / "daily").glob("*.dbn"))  # the bytes that were paid for
+    c2 = FakeClient()
+    p2 = provider(tmp_path, client=c2)
+    assert [x.date for x in p2.sessions("2026-11-30", "2026-12-04")] == DATES
+    assert not any(x["schema"] == "ohlcv-1d" for x in c2.calls) and p2.estimated_cost < 1  # not bought twice
+    assert not list((tmp_path / "cache" / "daily").glob("*.dbn"))  # converted, then removed

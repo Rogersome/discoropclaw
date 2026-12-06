@@ -9,7 +9,10 @@ Point-in-time universe: every symbol with a daily bar on a date traded that day,
 were later delisted are included (no survivorship from a current asset list).
 
 Spending: every download is priced with metadata.get_cost first; the run stops before any
-request that would take the estimated total above `max_cost` (USD). Downloads are cached.
+request that would take the estimated total above `max_cost` (USD). Downloads are cached; a paid
+download is written to disk before it is converted, so a failure afterwards never costs twice.
+Symbols: a request for ALL_SYMBOLS comes back without symbol mappings in its metadata, so its
+instrument ids are named with symbology.resolve (free).
 Record layouts were checked against databento 0.92 / databento-dbn 0.76 (DataFrames from
 DBNStore.to_df: OHLCV indexed by ts_event, BBO by ts_recv with bid_px_00/ask_px_00).
 """
@@ -22,6 +25,7 @@ import json
 import math
 import os
 import time
+import warnings
 from collections import defaultdict
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -168,18 +172,84 @@ class DatabentoHistory:
         path = self._key(kind, params)
         if path.exists():
             return self._load(path)
-        cost = self.cost_of(**params)
-        if self.estimated_cost + cost > self.max_cost:
-            raise BudgetExceeded(
-                f"next download ({kind}, about ${cost:.2f}) would take the estimated spend to "
-                f"${self.estimated_cost + cost:.2f}, above the ${self.max_cost:.2f} limit. Raise --max-cost to continue "
-                f"(cached data is kept, so nothing already downloaded is paid for twice).")
-        self.estimated_cost += cost
-        self.calls += 1
-        data = convert(self.client.timeseries.get_range(**params).to_df())
+        raw = path.with_name(path.name.replace(".json.gz", ".dbn"))
+        store = None
+        if raw.exists():
+            if keep:  # paid for by an earlier run that stopped before converting it
+                import databento as db
+
+                store = db.DBNStore.from_file(raw)
+            else:
+                raw.unlink()
+        if store is None:
+            cost = self.cost_of(**params)
+            if self.estimated_cost + cost > self.max_cost:
+                raise BudgetExceeded(
+                    f"next download ({kind}, about ${cost:.2f}) would take the estimated spend to "
+                    f"${self.estimated_cost + cost:.2f}, above the ${self.max_cost:.2f} limit. Raise --max-cost to "
+                    f"continue (cached data is kept, so nothing already downloaded is paid for twice).")
+            self.estimated_cost += cost
+            self.calls += 1
+            self.log(f"  downloading {params['dataset']} {params['schema']} ({kind}): about ${cost:.2f}, "
+                     f"${self.estimated_cost:.2f} of ${self.max_cost:.2f} so far")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                store = self.client.timeseries.get_range(**params)
+            for w in caught:  # e.g. days Databento marks as degraded: worth a line in the report
+                msg = "Databento: " + str(w.message).split(" See:")[0]
+                if msg not in self.notes:
+                    self.notes.append(msg)
+                    self.log("  " + msg)
+            if keep and hasattr(store, "to_file"):
+                raw.parent.mkdir(parents=True, exist_ok=True)
+                store.to_file(raw)
+        data = convert(self._frame(store, params))
         if keep:
             self._save(path, data)
+        if raw.exists():
+            raw.unlink()
         return data
+
+    def _frame(self, store, params: dict):
+        """The response as a DataFrame with a symbol on every row. An ALL_SYMBOLS response has no
+        symbol mappings in its metadata (the symbol column is empty): name the instrument ids with
+        symbology.resolve, which is not billed."""
+        df = store.to_df()
+        if len(df) == 0 or "symbol" not in df.columns or "instrument_id" not in df.columns or df["symbol"].notna().all():
+            return df
+        failed = []
+        try:
+            store.insert_symbology_json(store.request_symbology(self.client), clear_existing=False)
+            df = store.to_df()
+        except Exception as e:
+            failed.append(f"resolve ALL_SYMBOLS: {type(e).__name__}: {e}")
+        missing = sorted({int(x) for x in df.loc[df["symbol"].isna(), "instrument_id"]})
+        if missing:
+            d0 = str(params["start"])[:10]
+            d1 = dt.datetime.fromtimestamp(parse_utc(str(params["end"]) if "T" in str(params["end"])
+                                                     else f"{params['end']}T00:00:00Z") + 86399,
+                                           tz=dt.timezone.utc).date().isoformat()  # exclusive end, rounded up
+            for i in range(0, len(missing), 2000):
+                try:
+                    res = self.client.symbology.resolve(dataset=params["dataset"], symbols=[str(x) for x in missing[i:i + 2000]],
+                                                        stype_in="instrument_id", stype_out="raw_symbol",
+                                                        start_date=d0, end_date=d1)
+                    store.insert_symbology_json(res, clear_existing=False)
+                except Exception as e:
+                    failed.append(f"resolve instrument ids: {type(e).__name__}: {e}")
+                    break
+            df = store.to_df()
+        unnamed = int(df["symbol"].isna().sum())
+        if unnamed == len(df):
+            raise RuntimeError(
+                f"Databento returned {len(df)} {params['schema']} records without symbol names and the symbology "
+                f"lookup did not name them ({'; '.join(failed) or 'no mappings returned'}). The download is kept "
+                f"in the cache, so running again does not pay for it twice.")
+        if unnamed:
+            self.notes.append(f"{params['dataset']} {params['schema']}: {unnamed} of {len(df)} records had "
+                              f"instrument ids with no symbol and were dropped")
+            df = df[df["symbol"].notna()]
+        return df
 
     @staticmethod
     def _final(end_ts: float) -> bool:
@@ -216,10 +286,10 @@ class DatabentoHistory:
     def _load_daily(self, start: str, end: str) -> Dict[str, List[DailyBar]]:
         if self._daily_all is not None and self._daily_window == (start, end):
             return self._daily_all
-        end_ts, trimmed = self._clamp(self.daily_dataset, "ohlcv-1d", parse_utc(f"{end}T00:00:00Z") + 86400)
+        end_ts, _ = self._clamp(self.daily_dataset, "ohlcv-1d", parse_utc(f"{end}T00:00:00Z") + 86400)
         params = dict(dataset=self.daily_dataset, schema="ohlcv-1d", symbols="ALL_SYMBOLS", stype_in="raw_symbol",
                       start=start, end=self._iso(end_ts))
-        rows = self._fetch("daily", params, ohlcv_rows, keep=self._final(ny_ts(end, "20:00")) and not trimmed)
+        rows = self._fetch("daily", params, ohlcv_rows, keep=self._final(min(ny_ts(end, "20:00"), end_ts)))
         self._daily_all = daily_from_rows(rows)
         self._daily_window = (start, end)
         return self._daily_all
@@ -228,7 +298,9 @@ class DatabentoHistory:
         daily = self._load_daily(start, end)
         ref = daily.get(self.reference_symbol) or []
         if not ref:
-            raise RuntimeError(f"no daily bars for {self.reference_symbol} in {self.daily_dataset}: check the dataset")
+            sample = ", ".join(sorted(map(str, daily))[:5])
+            raise RuntimeError(f"no daily bars for {self.reference_symbol} in {self.daily_dataset} from {start} to {end} "
+                               f"({len(daily)} symbols received{': ' + sample if sample else ''})")
         dates = [b.date for b in ref]
         closes = self._early_closes(dates)
         out = [Session(d, "09:30", closes.get(d, "16:00")) for d in dates]
@@ -240,12 +312,11 @@ class DatabentoHistory:
         between 13:00 and 16:00 compared with the morning."""
         if not dates:
             return {}
-        end_ts, trimmed = self._clamp(self.intraday_dataset, "ohlcv-1h", ny_ts(dates[-1], "20:00"))
+        end_ts, _ = self._clamp(self.intraday_dataset, "ohlcv-1h", ny_ts(dates[-1], "20:00"))
         params = dict(dataset=self.intraday_dataset, schema="ohlcv-1h", symbols=[self.reference_symbol],
                       stype_in="raw_symbol", start=self._iso(ny_ts(dates[0], "04:00")), end=self._iso(end_ts))
         try:
-            rows = self._fetch("hourly_ref", params, ohlcv_rows,
-                               keep=self._final(ny_ts(dates[-1], "20:00")) and not trimmed)
+            rows = self._fetch("hourly_ref", params, ohlcv_rows, keep=self._final(end_ts))
         except BudgetExceeded:
             raise
         except Exception as e:  # not fatal: assume normal closes, and say so
@@ -271,12 +342,12 @@ class DatabentoHistory:
         snaps = sorted({dates[i] for i in range(0, len(dates), 20)} | ({last} if last else set()))
         info: Dict[str, list] = {}
         for d in snaps:
-            d_end, trimmed = self._clamp(self.intraday_dataset, "definition", parse_utc(f"{d}T00:00:00Z") + 86400)
+            d_end, _ = self._clamp(self.intraday_dataset, "definition", parse_utc(f"{d}T00:00:00Z") + 86400)
             params = dict(dataset=self.intraday_dataset, schema="definition", symbols="ALL_SYMBOLS",
                           stype_in="raw_symbol", start=d, end=self._iso(d_end))
             try:
                 for sym, cfi, stype, exch in self._fetch("definitions", params, definition_rows,
-                                                         keep=self._final(ny_ts(d, "20:00")) and not trimmed):
+                                                         keep=self._final(min(ny_ts(d, "20:00"), d_end))):
                     info.setdefault(sym, [cfi or "", stype or "", exch or ""])
             except BudgetExceeded:
                 raise
@@ -300,12 +371,12 @@ class DatabentoHistory:
     def day_data(self, symbols: Sequence[str], date: str) -> Dict[str, DayData]:
         session = self._sessions.get(date) or Session(date)
         t0 = ny_ts(date, "04:00")
-        t1, trimmed = self._clamp(self.intraday_dataset, "ohlcv-1m", ny_ts(date, "20:00"))
+        t1, _ = self._clamp(self.intraday_dataset, "ohlcv-1m", ny_ts(date, "20:00"))
         out: Dict[str, DayData] = {}
         for chunk in self._chunks(symbols):
             params = dict(dataset=self.intraday_dataset, schema="ohlcv-1m", symbols=chunk, stype_in="raw_symbol",
                           start=self._iso(t0), end=self._iso(t1))
-            rows = self._fetch("minute", params, ohlcv_rows, keep=self._final(t1) and not trimmed)
+            rows = self._fetch("minute", params, ohlcv_rows, keep=self._final(t1))
             bars = aggregate_minutes(rows, self.bar_minutes)
             for sym in chunk:
                 out[sym] = to_day_data(bars.get(sym, []), date, self.bar_minutes, session)
@@ -326,10 +397,10 @@ class DatabentoHistory:
 
     def quotes_before(self, symbols: Sequence[str], ts: int) -> Dict[str, Optional[Quote]]:
         """Latest top-of-book (sampled each minute) strictly before `ts`, for several symbols at once."""
-        end_ts, trimmed = self._clamp(self.intraday_dataset, "bbo-1m", ts)
+        end_ts, _ = self._clamp(self.intraday_dataset, "bbo-1m", ts)
         params = dict(dataset=self.intraday_dataset, schema="bbo-1m", symbols=sorted(set(symbols)),
                       stype_in="raw_symbol", start=self._iso(ts - 30 * 60), end=self._iso(end_ts))
-        rows = self._fetch("bbo", params, bbo_rows, keep=self._final(ts) and not trimmed)
+        rows = self._fetch("bbo", params, bbo_rows, keep=self._final(end_ts))
         best: Dict[str, Quote] = {}
         for sym, t, bid, ask in rows:
             if t < ts and bid and ask and not (math.isnan(bid) or math.isnan(ask)) and ask > bid:
