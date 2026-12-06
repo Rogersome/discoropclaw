@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 MAX_KELLY_MULTIPLIER = 0.25  # quarter Kelly: a hard ceiling, not a default
 
@@ -160,3 +160,133 @@ class AgentConfig:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# ---------------------------------------------------------------- stocks-in-play scanner
+def _hhmm(s: str) -> int:
+    h, m = s.split(":")
+    if not (0 <= int(h) < 24 and 0 <= int(m) < 60):
+        raise ValueError(f"bad time {s!r}")
+    return int(h) * 60 + int(m)
+
+
+@dataclass(frozen=True)
+class ScannerConfig:
+    """Every threshold, weight, toggle and schedule of the scanner. Percent fields are in percent
+    (0.3 means 0.3%). Times are New York clock times "HH:MM"."""
+
+    # Stage 1: universe filters
+    min_price: float = 2.0
+    max_price: float = 200.0
+    min_dollar_vol: float = 20_000_000.0
+    adv_days: int = 20
+    max_spread_pct: float = 0.3
+    spread_missing: str = "fail"  # no quote available: "fail" or "pass" (logged as unknown either way)
+    atr_days: int = 14
+    min_atr_pct: float = 1.5
+    max_atr_pct: float = 12.0
+    exclude_etf: bool = True
+    exclude_leveraged_etf: bool = True
+    exclude_otc: bool = True
+    exclude_halted: bool = True
+    halt_stale_min: int = 10  # regular session: no trades for this long counts as halted
+    # Alpaca has no ETF flag, so funds are recognised by name. Approximate: extend the lists below,
+    # or force a symbol either way with include_symbols / exclude_symbols.
+    etf_name_patterns: List[str] = field(default_factory=lambda: [
+        r"\bETF\b", r"\bETN\b", r"\bETP\b", r"\bFund\b", r"\biShares\b", r"\bSPDR\b", r"\bQQQ\b",
+        r"\bProShares\b", r"\bDirexion\b", r"\bGraniteShares\b", r"\bVanEck\b", r"\bWisdomTree\b",
+        r"\bGrayscale\b.*\bTrust\b", r"\bShares\b.*\bTrust\b", r"\bSelect Sector\b"])
+    # Only checked on names that already look like funds: a leveraged or inverse fund.
+    leveraged_name_patterns: List[str] = field(default_factory=lambda: [
+        r"\b-?[1-5](\.\d+)?x\b", r"\bUltra(Pro|Short)?\b", r"\bLeveraged\b", r"\bInverse\b", r"\bBull\b",
+        r"\bBear\b", r"\bShort\b", r"\bDaily Target\b"])
+    include_symbols: List[str] = field(default_factory=list)  # always considered (still filtered)
+    exclude_symbols: List[str] = field(default_factory=list)  # never considered
+
+    # Stage 2: pre-market ranking
+    rvol_days: int = 20
+    rvol_min_days: int = 10
+    premarket_start: str = "04:00"
+    premarket_scan_times: List[str] = field(default_factory=lambda: [
+        "09:00", "09:05", "09:10", "09:15", "09:20", "09:25"])
+    catalyst_lookback_hours: float = 24.0
+    premarket_weights: Dict[str, float] = field(default_factory=lambda: {
+        "gap": 0.5, "rvol": 0.4, "catalyst": 0.1})
+    top_n: int = 15
+
+    # Stage 3: intraday refresh
+    refresh_min: int = 5
+    intraday_end: str = "15:45"
+    intraday_weights: Dict[str, float] = field(default_factory=lambda: {
+        "change": 0.4, "rvol": 0.4, "gap": 0.1, "catalyst": 0.1})
+
+    # Data
+    bar_minutes: int = 5
+    data_feed: str = "sip"
+    data_lag_min: int = 15  # a scan at T uses only data timestamped before T - lag
+
+    # Live trading cost control: how many watchlist names the decider scores each candle
+    decide_top_n: int = 5
+
+    # Audit log: "all" records every excluded symbol with its reason; "counts" only the totals
+    log_exclusions: str = "all"
+
+    PREMARKET_FEATURES = ("gap", "rvol", "catalyst")
+    INTRADAY_FEATURES = ("change", "rvol", "gap", "catalyst")
+
+    def __post_init__(self) -> None:
+        import re
+
+        if not 0 < self.min_price < self.max_price:
+            raise ValueError("need 0 < min_price < max_price")
+        if self.min_dollar_vol < 0 or not 0 < self.max_spread_pct < 100:
+            raise ValueError("min_dollar_vol must be >= 0 and max_spread_pct in (0, 100)")
+        if not 0 <= self.min_atr_pct < self.max_atr_pct:
+            raise ValueError("need 0 <= min_atr_pct < max_atr_pct")
+        if self.log_exclusions not in ("all", "counts"):
+            raise ValueError("log_exclusions must be 'all' or 'counts'")
+        if self.spread_missing not in ("fail", "pass"):
+            raise ValueError("spread_missing must be 'fail' or 'pass'")
+        for name in ("adv_days", "atr_days", "rvol_days", "rvol_min_days", "top_n", "refresh_min",
+                     "bar_minutes", "decide_top_n"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1")
+        if self.rvol_min_days > self.rvol_days:
+            raise ValueError("rvol_min_days cannot exceed rvol_days")
+        if self.data_lag_min < 0:
+            raise ValueError("data_lag_min must be >= 0")
+        if self.data_feed not in ("sip", "iex", "delayed_sip"):
+            raise ValueError("data_feed must be sip, iex or delayed_sip")
+        for t in [self.premarket_start, self.intraday_end, *self.premarket_scan_times]:
+            _hhmm(t)
+        if any(_hhmm(t) >= 9 * 60 + 30 or _hhmm(t) <= _hhmm(self.premarket_start)
+               for t in self.premarket_scan_times):
+            raise ValueError("premarket_scan_times must fall between premarket_start and 09:30")
+        for label, weights, allowed in (("premarket_weights", self.premarket_weights, self.PREMARKET_FEATURES),
+                                        ("intraday_weights", self.intraday_weights, self.INTRADAY_FEATURES)):
+            bad = set(weights) - set(allowed)
+            if bad:
+                raise ValueError(f"{label}: unknown features {sorted(bad)}; allowed {allowed}")
+            if any(w < 0 for w in weights.values()) or sum(weights.values()) <= 0:
+                raise ValueError(f"{label}: weights must be >= 0 and not all zero")
+        for p in [*self.etf_name_patterns, *self.leveraged_name_patterns]:
+            re.compile(p)
+
+    @classmethod
+    def load(cls, path: str | Path | None) -> "ScannerConfig":
+        if path is None:
+            return cls()
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        known = {f.name for f in fields(cls)}
+        unknown = set(raw) - known
+        if unknown:
+            raise ValueError(f"unknown scanner config keys: {sorted(unknown)}")
+        return cls(**raw)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def fingerprint(self) -> str:
+        import hashlib
+
+        return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()[:12]
