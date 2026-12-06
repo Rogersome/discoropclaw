@@ -482,7 +482,7 @@ function renderProb() {
   });
   for (const [setup, card, chart] of cards) {  // drawn after every card is in the grid, so widths are final
     const ds = S.decisions.filter((d) => d.setup === setup.name && d.t >= t0).sort((a, b) => a.t - b.t);
-    if (ds.length < 2) { chart.append(el("div", { class: "empty" }, ds.length ? "One decision so far; the line starts with the second." : "No decisions yet.")); continue; }
+    if (ds.length < 2) { chart.append(el("div", { class: "empty" }, ds.length ? "One decision so far; the line starts with the second." : waitingText())); continue; }
     const F = frame(chart, 180, 44, 16);
     const ta = ds[0].t, tb = ds[ds.length - 1].t;
     const xs = (t) => F.pad.l + ((t - ta) / (tb - ta || 1)) * F.iw, ys = (v) => F.pad.t + (1 - v) * F.ih;
@@ -506,6 +506,11 @@ function renderProb() {
   }
 }
 
+function waitingText() {
+  const g = S.meta.granularity_s, next = Math.ceil(Date.now() / 1000 / g) * g + 2;
+  return `No decisions yet in ${S.meta.run_dir}. The agent decides when each ${g / 60}-min candle closes; next at ${fmtTime(next)}.`;
+}
+
 /* ---------- tables ---------- */
 function table(headers, rows, empty) {
   if (!rows.length) return el("div", { class: "empty" }, empty);
@@ -527,7 +532,7 @@ function renderLog() {
     return [fmtDT(d.t), d.setup, d.decider || "heuristic", `${dir} ${dir === "neutral" ? "" : fmtPct(p[dir])}`, d.decision.regime.replace("_", " "), `${d.decision.setup_quality}/3`,
       d.gate.fire ? (d.fill ? "Opened" : d.skipped ? "Skipped" : "Fired, no fill") : "No trade", (d.gate.reasons || []).join("; ")];
   });
-  $("log").replaceChildren(table(["Time", "Setup", "Model", "Direction", "Regime", "Quality", "Outcome", "Why not"], rows, "No decisions yet."));
+  $("log").replaceChildren(table(["Time", "Setup", "Model", "Direction", "Regime", "Quality", "Outcome", "Why not"], rows, waitingText()));
 }
 function renderSnapshot() {
   const st = [...S.steps].reverse().find((x) => x.snapshot);
