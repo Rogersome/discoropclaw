@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import datetime as dt
 import json
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 
 from .broker import PaperBroker
 from .config import AgentConfig
-from .decider import HeuristicDecider, JevDecider
+from .decider import ClaudeDecider, DeciderError, HeuristicDecider, JevDecider
 from .escalation import Escalator, OpusBrain
 from .journal import Journal
 from .loop import Agent
@@ -67,16 +68,35 @@ def save_risk(risk: RiskLayer, run_dir: Path) -> None:
     }, indent=2), encoding="utf-8")
 
 
-def build_agent(args, symbol: str) -> Agent:
+def make_decider(kind: str, cfg: AgentConfig):
+    d = cfg.decider
+    if kind == "claude":
+        return ClaudeDecider(d.claude_model, d.claude_effort, d.claude_timeout_s, cfg.granularity_s)
+    if kind == "jev":
+        return JevDecider(d.jev_url, d.jev_model, d.timeout_s)
+    return HeuristicDecider()
+
+
+def build_agent(args, symbol: str, offline: bool = False) -> Agent:
     cfg = AgentConfig.load(args.config)
     if getattr(args, "granularity", None):
         cfg = dataclasses.replace(cfg, granularity_s=args.granularity)
+    if getattr(args, "decider", None):
+        cfg = dataclasses.replace(cfg, decider=dataclasses.replace(cfg.decider, kind=args.decider))
     setups = load_setups(args.setups)
     run_dir = Path(args.run_dir)
-    if cfg.decider.kind == "jev":
-        decider = JevDecider(cfg.decider.jev_url, cfg.decider.jev_model, cfg.decider.timeout_s)
-    else:
+    shadows = []
+    if offline:
         decider = HeuristicDecider()
+    else:
+        decider = make_decider(cfg.decider.kind, cfg)
+        for kind in cfg.decider.shadows:
+            if kind == cfg.decider.kind:
+                continue
+            if kind == "jev" and not os.environ.get("TYPESAFE_API_KEY"):
+                print("Shadow 'jev' skipped: TYPESAFE_API_KEY is not set.")
+                continue
+            shadows.append(make_decider(kind, cfg))
     brain = None
     if cfg.escalation.enabled and not args.no_brain:
         brain = OpusBrain(cfg.escalation.model, cfg.escalation.timeout_s)
@@ -84,14 +104,44 @@ def build_agent(args, symbol: str) -> Agent:
     broker = RiskGuardedBroker(PaperBroker(cash=args.cash, costs=cfg.costs), risk)
     return Agent(cfg, symbol, setups, decider, broker,
                  Escalator(brain, cfg.escalation.cooldown_candles, cfg.escalation.max_per_day),
-                 Journal(run_dir / "journal"), load_calibrator())
+                 Journal(run_dir / "journal"), load_calibrator(), shadows=shadows)
+
+
+AUTH_HINT = """\
+To let Claude decide, give this machine Anthropic API credentials (billed to a Claude Console
+account, separate from a claude.ai subscription):
+  - create a key at https://platform.claude.com/settings/keys and set ANTHROPIC_API_KEY, or
+  - sign in with the `ant` CLI: ant auth login
+Or run without Claude for now: --decider heuristic"""
+
+
+def summary_line(rec: dict) -> str:
+    when = time.strftime("%H:%M", time.localtime(rec["t"]))
+    if "skip" in rec:
+        return f"{when} skipped: {rec['skip']}"
+    head = f"{when} px {rec.get('price', 0):,.2f}"
+    if "decider_latency_ms" in rec:
+        head += f" | {rec.get('decider')} {rec['decider_latency_ms'] / 1000:.1f}s"
+        if rec.get("decider_cost_usd") is not None:
+            head += f" ${rec['decider_cost_usd']:.3f}"
+    if "decider_error" in rec:
+        return f"{head} | NO DECISION: {rec['decider_error']}"
+    parts = []
+    for g in rec.get("gates", []):
+        parts.append(f"{g['setup']}: " + ("FIRE" if g["fire"] else "no trade (" + (g["reasons"] or ["?"])[0] + ")"))
+    pos = rec.get("position_qty") or 0
+    if pos:
+        parts.append(f"position {pos:+.6f}")
+    return head + " | " + " | ".join(parts)
 
 
 def cmd_replay(args) -> int:
     from .data import read_candles_csv
     from .synth import synthetic_candles
 
-    agent = build_agent(args, args.symbol)
+    agent = build_agent(args, args.symbol, offline=True)
+    print("Replay uses the offline heuristic: language-model deciders would cost money on every candle,\n"
+          "and on historical data they may remember what the price did next.")
     g = agent.cfg.granularity_s
     if args.synthetic:
         candles = synthetic_candles(args.synthetic, granularity_s=g)
@@ -132,6 +182,14 @@ def cmd_paper(args) -> int:
             print(SSL_HINT, file=sys.stderr)
         return 1
     print(f"{name} OK: {n} candles received.")
+    agent.exec_price_fn = feed.ticker  # paper entries fill at the price after the decision, not before
+    if not isinstance(agent.decider, HeuristicDecider):
+        if not preflight_decision(agent, feed, args.product):
+            return 1
+    else:
+        print("Decider: offline heuristic (no edge; plumbing only).")
+    if agent.shadows:
+        print("Shadow models (scored, never trade): " + ", ".join(sd.name for sd in agent.shadows))
     print(f"Paper trading {args.product} every {g}s. Create {Path(args.run_dir) / 'KILL'} to stop adding risk.")
     while True:
         now = time.time()
@@ -143,9 +201,36 @@ def cmd_paper(args) -> int:
             continue
         rec = agent.on_candle(int(time.time()), candles, book, trades)
         save_risk(agent.broker.risk, Path(args.run_dir))
-        print(json.dumps(rec, default=str))
+        print(summary_line(rec), flush=True)
         if args.max_candles and agent.candle_index >= args.max_candles:
             return 0
+
+
+def preflight_decision(agent: Agent, feed, product: str) -> bool:
+    """One real decision on current data before the loop starts, so problems show up now."""
+    from .state_engine import build_snapshot
+
+    now = int(time.time())
+    candles = feed.candles()
+    last = max((c for c in candles if c.ts_close <= now), key=lambda c: c.ts_close)
+    snap = build_snapshot(now, product, candles, agent._portfolio(last.close),
+                          granularity_s=agent.cfg.granularity_s)
+    print(f"Test decision with {agent.decider.name} (one paid call)...", flush=True)
+    try:
+        ds = agent.decider.decide(snap, agent.setups)
+    except DeciderError as e:
+        print(f"{agent.decider.name} is not working: {e}", file=sys.stderr)
+        if agent.decider.name == "claude":
+            print(AUTH_HINT, file=sys.stderr)
+        return False
+    meta = agent.decider.last_meta or {}
+    cost = f", about ${meta['cost_usd']:.3f}" if meta.get("cost_usd") is not None else ""
+    print(f"{agent.decider.name} OK ({meta.get('model', '')}): {meta.get('latency_ms', 0) / 1000:.1f}s{cost}")
+    for d in ds:
+        p = d.direction_probs
+        print(f"  {d.setup}: long {p['long']:.0%} / short {p['short']:.0%} / neither {p['neutral']:.0%}"
+              f" - {(meta.get('notes') or {}).get(d.setup, '')}")
+    return True
 
 
 def cmd_ui(args) -> int:
@@ -256,6 +341,8 @@ def main(argv=None) -> int:
     pp.add_argument("--exchange", choices=["coinbase", "kraken"], default="coinbase",
                     help="public market data source (no account or key needed)")
     pp.add_argument("--max-candles", type=int, default=0)
+    pp.add_argument("--decider", choices=["claude", "heuristic", "jev"],
+                    help="override the decider that drives trades (default from config)")
     pp.add_argument("--granularity", type=int, choices=[60, 300, 900, 1800, 3600],
                     help="candle size in seconds (default from config: 900). Setup horizons are in "
                          "candles, so a smaller size also shortens every horizon; use its own --run-dir")

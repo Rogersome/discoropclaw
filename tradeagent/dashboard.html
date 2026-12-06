@@ -262,6 +262,14 @@ function renderLive() {
   const left = Math.max(0, next - now);
   tile("Next decision in", `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, "0")}`, "At " + fmtTime(next) + ` · every ${g / 60} min`);
 
+  const day = new Date(now * 1000).toISOString().slice(0, 10);
+  const today = (t) => new Date(t * 1000).toISOString().slice(0, 10) === day;
+  let spend = 0, calls = 0;
+  for (const x of S.steps) if (today(x.t) && x.decider_cost_usd != null) { spend += x.decider_cost_usd; calls++; }
+  for (const e of S.escalations) if (today(e.t) && e.cost_usd) spend += e.cost_usd;
+  const lastCost = st && st.decider_cost_usd != null ? ` · last call $${st.decider_cost_usd.toFixed(3)}` : "";
+  if (calls || S.meta.decider === "claude") tile("Model cost today (UTC)", "$" + spend.toFixed(2), `estimate · ${calls} calls${lastCost}`);
+
   const kb = $("kill-btn");
   kb.textContent = S.kill_file ? "Resume new risk" : "Stop new risk";
   kb.className = S.kill_file ? "" : "danger";
@@ -313,6 +321,16 @@ function renderDecisions() {
     card.append(el("div", { class: "sub" }, "Which barrier is hit first within the horizon (calibrated)"), bar,
       el("div", { class: "legend" }, ...parts.map(([n, , c]) => el("span", {}, el("i", { class: "key-rect", style: `background:var(${c})` }), n))));
     requestAnimationFrame(() => { for (const seg of bar.children) if (seg.scrollWidth > seg.clientWidth) seg.textContent = ""; });
+
+    const stp = stepAt(d.t);
+    const who = [d.decider || S.meta.decider, stp && stp.decider_model, stp && stp.decider_latency_ms != null ? (stp.decider_latency_ms / 1000).toFixed(1) + " s" : ""].filter(Boolean).join(" · ");
+    card.append(el("div", { class: "sub", style: "margin-top:8px" }, "Decided by " + who));
+    if (d.rationale) card.append(el("div", { class: "outcome", style: "margin-top:6px" }, el("b", {}, "Model's reasoning: "), d.rationale));
+    const sh = S.shadows.filter((x) => x.t === d.t && x.setup === setup.name);
+    for (const x of sh) {
+      const q = x.raw_direction_probs;
+      card.append(el("div", { class: "sub", style: "margin-top:4px" }, `Shadow · ${x.decider}: long ${fmtPct(q.long)} · short ${fmtPct(q.short)} · neither ${fmtPct(q.neutral)}`));
+    }
 
     const dec = d.decision, rp = dec.regime_probs;
     const facts = el("div", { class: "facts" },
@@ -520,7 +538,9 @@ function renderSnapshot() {
 /* ---------- top-level ---------- */
 function renderAll() {
   $("product").textContent = S.meta.product;
-  $("meta").textContent = `paper · decider: ${S.meta.decider} · ${S.meta.granularity_s / 60}-min candles · fee ${S.meta.fee_bps} bps`;
+  const dm = S.meta.decider_model ? ` (${S.meta.decider_model})` : "";
+  const shd = S.meta.shadows.length ? ` · shadows: ${S.meta.shadows.join(", ")}` : "";
+  $("meta").textContent = `paper · decider: ${S.meta.decider}${dm}${shd} · ${S.meta.granularity_s / 60}-min candles · fee ${S.meta.fee_bps} bps`;
   $("run-dir").textContent = S.meta.run_dir;
   renderLive(); renderDecisions(); renderPrice(); renderProb(); renderActivity(); renderLog(); renderSnapshot();
 }

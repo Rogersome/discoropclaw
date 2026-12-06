@@ -124,8 +124,20 @@ class ReviewResult:
                       "| Bin | n | Mean forecast | Observed |", "|---|---|---|---|"]
             for r in m["calibration"]:
                 lines.append(f"| {r['bin']} | {r['n']} | {r['mean_pred']:.3f} | {r['observed']:.3f} |")
+        mc = m.get("model_comparison") or {}
+        if mc.get("per_setup"):
+            models = mc["models"]
+            lines += ["", "## Model comparison (same candles, raw probabilities)", "",
+                      "| Setup | n | Climatology | " + " | ".join(f"{x} Brier (skill)" for x in models) + " |",
+                      "|---|---|---|" + "---|" * len(models)]
+            for name, r in sorted(mc["per_setup"].items()):
+                cells = [f"{r['models'][x]['brier']:.4f} ({r['models'][x]['skill']:+.3f})" for x in models]
+                lines.append(f"| {name} | {r['n']} | {r['climatology']:.4f} | " + " | ".join(cells) + " |")
+            lines += ["", "Lower Brier is better; skill above 0 beats always forecasting the base rates. "
+                      "Differences on fewer than a few hundred decisions are mostly noise."]
         f = m["fills"]
-        lines += ["", "## Fills and trades", "",
+        lines += ["", f"Model spend recorded in this journal: ${m.get('model_cost_usd', 0):.2f} (estimate).",
+                  "", "## Fills and trades", "",
                   f"Fills: {f['count']}, fees paid: {f['fees']:.2f}, "
                   f"mean slippage vs mid: {f['mean_slippage_bps']:.2f} bps.",
                   f"Closed trades: {m['trades']['count']}, win rate: {m['trades']['win_rate']}, "
@@ -138,6 +150,43 @@ class ReviewResult:
         lines += ["", "## Proposal (needs operator approval)", "", "```json",
                   json.dumps(self.proposal, indent=2), "```"]
         return "\n".join(lines)
+
+
+def compare_models(decisions: Sequence[dict], shadows: Sequence[dict], candles: Sequence[dict]) -> dict:
+    """Brier score of every model's raw direction probabilities, per setup, on the candles that
+    ALL models scored and that have resolved. Raw (not calibrated) so the comparison is fair."""
+    by_key: Dict[Tuple[int, str], Dict[str, dict]] = defaultdict(dict)
+    for d in decisions:
+        by_key[(d["t"], d["setup"])][d.get("decider", "unknown")] = d
+    for d in shadows:
+        by_key[(d["t"], d["setup"])][d["decider"]] = d
+    models = sorted({m for v in by_key.values() for m in v})
+    if len(models) < 2:
+        return {"models": models, "per_setup": {}}
+    per_setup: Dict[str, dict] = {}
+    for (t, setup), recs in sorted(by_key.items()):
+        if set(recs) != set(models):
+            continue  # not every model scored this candle
+        any_rec = next(iter(recs.values()))
+        y = label_decision(t, any_rec["price"], any_rec["sig1"], any_rec["horizon"], any_rec["barrier_k"], candles)
+        if y in (None, "ambiguous"):
+            continue
+        row = per_setup.setdefault(setup, {"n": 0, "outcomes": [], "bs": defaultdict(float)})
+        row["n"] += 1
+        row["outcomes"].append(y)
+        for m, r in recs.items():
+            row["bs"][m] += brier(r["raw_direction_probs"], y)
+    out = {}
+    for setup, row in per_setup.items():
+        n = row["n"]
+        counts = Counter(row["outcomes"])
+        base = {k: counts.get(k, 0) / n for k in CLASSES}
+        clim = sum(brier(base, y) for y in row["outcomes"]) / n
+        out[setup] = {"n": n, "climatology": clim,
+                      "models": {m: {"brier": row["bs"][m] / n,
+                                     "skill": 1 - (row["bs"][m] / n) / clim if clim > 0 else 0.0}
+                                 for m in models}}
+    return {"models": models, "per_setup": out}
 
 
 def run_review(journal: Journal, min_resolved_for_calibration: int = 200) -> ReviewResult:
@@ -204,6 +253,9 @@ def run_review(journal: Journal, min_resolved_for_calibration: int = 200) -> Rev
                    "mean_ret": f"{sum(rets) / len(rets):+.4%}" if rets else "n/a",
                    "mean_entry_p": f"{sum(entry_p) / len(entry_p):.3f}" if entry_p else "n/a"},
         "blocked": blocked_out,
+        "model_comparison": compare_models(decisions, list(journal.read("shadows")), candles),
+        "model_cost_usd": sum((r.get("decider_cost_usd") or 0) for r in journal.read("steps"))
+        + sum((e.get("cost_usd") or 0) for e in journal.read("escalations")),
     }
 
     proposal: dict = {"calibrator_knots": None, "notes": []}

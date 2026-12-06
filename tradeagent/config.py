@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import List
 
 MAX_KELLY_MULTIPLIER = 0.25  # quarter Kelly: a hard ceiling, not a default
 
@@ -60,12 +61,26 @@ class EscalationConfig:
     timeout_s: float = 120.0
 
 
+DECIDER_KINDS = ("heuristic", "claude", "jev")
+
+
 @dataclass(frozen=True)
 class DeciderConfig:
-    kind: str = "heuristic"  # "heuristic" (offline) or "jev"
+    kind: str = "heuristic"  # the decider that drives trades: "heuristic" (offline), "claude" or "jev"
+    shadows: List[str] = field(default_factory=list)  # also scored on every candle, never trade
+    claude_model: str = "claude-opus-5-5"
+    claude_effort: str = "medium"  # low | medium | high | xhigh | max
+    claude_timeout_s: float = 180.0
     jev_url: str = "https://api.typesafe.ai/v1/systemone"  # unverified, see decider.py
     jev_model: str = "jev-latest"
-    timeout_s: float = 2.0
+    timeout_s: float = 2.0  # Jev
+
+    def __post_init__(self) -> None:
+        for k in [self.kind, *self.shadows]:
+            if k not in DECIDER_KINDS:
+                raise ValueError(f"unknown decider {k!r}; choose from {DECIDER_KINDS}")
+        if self.claude_effort not in ("low", "medium", "high", "xhigh", "max"):
+            raise ValueError(f"claude_effort must be low, medium, high, xhigh or max, got {self.claude_effort!r}")
 
 
 @dataclass(frozen=True)

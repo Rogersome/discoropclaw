@@ -19,7 +19,7 @@ Two things live here:
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                                   # 93 tests, offline
+python -m pytest -q                                   # 107 tests, offline
 
 # End-to-end on synthetic data (plumbing only; says nothing about edge)
 python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
@@ -86,19 +86,46 @@ counted in candles, so a shorter candle also shortens every horizon.
 6. **Journal** (`journal.py`): every decision, escalation, fill, trade and candle is saved as JSONL
    under `<run-dir>/journal/`.
 
-## Turning on the real models
+## Who makes the decision
 
-**Claude Opus 5.5 (escalation).** Run `ant auth login`, or set `ANTHROPIC_API_KEY`. Escalations
-use `claude-opus-5-5` with structured JSON output and server-side refusal fallback. They are rate
-limited (`escalation.cooldown_candles`, `escalation.max_per_day`). Without credentials every
-escalation fails safe: no crisis-regime entries.
+`config/agent.json` → `decider`:
 
-**TypeSafe Jev (reflex).** Set `"decider": {"kind": "jev"}` in `config/agent.json`, and set
-`TYPESAFE_API_KEY` with a key from the TypeSafe console. **The request and response format in
-`decider.py` (`build_request`, `parse_answers`) is unverified:** the TypeSafe API was not
-reachable from the build environment, so it follows third-party write-ups. Check it against the
-official docs first. Only those two functions should need to change. Any error means no new risk
-on that candle.
+| Setting | Default | Meaning |
+|---|---|---|
+| `kind` | `claude` | The model whose answers drive trades: `claude`, `heuristic` (offline) or `jev` |
+| `claude_model` | `claude-opus-5-5` | Opus 5.5. `claude-sonnet-5-5` and `claude-haiku-5-5` also work and cost less |
+| `claude_effort` | `medium` | How hard it thinks: `low` to `max`. Higher costs more and takes longer |
+| `shadows` | `heuristic`, `jev` | Also scored on every candle and journaled, but never trade. `jev` is skipped until `TYPESAFE_API_KEY` is set |
+
+**Credentials for Claude.** A Claude Console account (platform.claude.com) with API credits, which
+is separate from a claude.ai subscription. Either create a key at
+https://platform.claude.com/settings/keys and set `ANTHROPIC_API_KEY`, or sign in with the `ant`
+CLI (`ant auth login`). On Windows the key is simplest:
+
+```powershell
+[Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", "<your key>", "User")   # then open a new window
+```
+
+**What it costs.** Opus 5.5 is $4 per million input tokens and $20 per million output tokens
+(output includes its thinking). One decision is roughly 2-3K tokens in and 1-3K out, so about
+$0.03-0.07, or roughly $3-7 a day on 15-minute candles (estimate; the dashboard and the review
+show what was actually recorded). Opus escalations are separate and capped at 24 a day.
+
+**What happens at startup.** `paper` makes one real test decision and prints the model's answer,
+its speed and its cost, or the error and how to fix it. Each candle prints one summary line.
+Paper entries fill at the live price after the model has answered, not the price before it.
+
+**Comparing models.** `review` adds a table with every model's Brier score on the same candles.
+Whichever model beats the base rates over a few hundred resolved decisions earns the right to
+drive trades; possibly none will.
+
+**Replays always use the offline heuristic.** A language model would cost money on every
+historical candle, and it may remember what the price did next, which makes a backtest look better
+than reality.
+
+**TypeSafe Jev.** Set `TYPESAFE_API_KEY`. The request and response format in `decider.py`
+(`build_request`, `parse_answers`) is **unverified**: the TypeSafe API was not reachable from the
+build environment. Check it against TypeSafe's documentation first.
 
 ## Operator controls
 
@@ -156,7 +183,7 @@ looks profitable.
 tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
               loop, journal, review, data (Coinbase, Kraken, CSV), synth, cli,
               dashboard (.py server + .html page)
-tests/        one test file per module (93 tests)
+tests/        one test file per module (107 tests)
 config/       agent.json (limits), setups.json (finalists), calibration.json (after approval)
 research/     dated market research behind the setups
 docs/SPEC.md  spec, architecture, build plan, live gate

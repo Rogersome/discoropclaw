@@ -102,6 +102,7 @@ class OpusBrain:
     model: str = "claude-opus-5-5"
     timeout_s: float = 120.0
     effort: str = "high"
+    last_cost_usd: float = 0.0
     _client: object = None
 
     def _get_client(self):
@@ -112,6 +113,7 @@ class OpusBrain:
         return self._client
 
     def review(self, ctx: EscalationContext) -> Verdict:
+        self.last_cost_usd = 0.0
         client = self._get_client()
         resp = client.beta.messages.create(
             model=self.model,
@@ -122,6 +124,12 @@ class OpusBrain:
             output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": VERDICT_SCHEMA}},
             messages=[{"role": "user", "content": ctx.render()}],
         )
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            from .decider import PRICES_PER_MTOK
+
+            pin, pout = PRICES_PER_MTOK.get(self.model, (0.0, 0.0))
+            self.last_cost_usd = ((usage.input_tokens or 0) * pin + (usage.output_tokens or 0) * pout) / 1e6
         if resp.stop_reason == "refusal":
             return fail_safe(ctx.kind, "model declined the request")
         if resp.stop_reason == "max_tokens":

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from .broker import Order
 from .config import AgentConfig
@@ -46,6 +46,8 @@ class Agent:
     candle_index: int = 0
     last_exit_ts: Optional[int] = None
     journaled_candle_ts: Optional[int] = None
+    shadows: Sequence[Decider] = ()  # scored and journaled on every candle; never trade
+    exec_price_fn: Optional[Callable[[], float]] = None  # fresh price for entry fills (paper)
 
     def __post_init__(self):
         self.setups = [s for s in self.setups if s.enabled and s.symbol == self.symbol]
@@ -168,12 +170,18 @@ class Agent:
                    day_start_equity=self.broker.risk.day_start_equity)
         self._journal_new_candles(candles, now)
 
+        rec["decider"] = _name(self.decider)
         try:
             decisions = self.decider.decide(snap, self.setups)
         except DeciderError as e:
             rec["decider_error"] = str(e)
-            self.journal.write("errors", {"t": now, "error": str(e)})
+            self._record_meta(rec)
+            self.journal.write("errors", {"t": now, "error": str(e), "decider": _name(self.decider)})
+            self._run_shadows(snap, now)
             return rec
+        meta = self._record_meta(rec)
+        notes = meta.get("notes") or {}
+        self._run_shadows(snap, now)
         by_name = {d.setup: d for d in decisions}
         day = utc_day(now)
 
@@ -187,7 +195,8 @@ class Agent:
                                           self.candle_index, day)
                 rec["position_review"] = v.model_dump()
                 self.journal.write("escalations", {"t": now, "setup": setup.name, "kind": "position",
-                                                   "reason": why, "verdict": v.model_dump()})
+                                                   "reason": why, "verdict": v.model_dump(),
+                                                   "cost_usd": self._brain_cost(v)})
                 pos = self.broker.position(self.symbol)
                 if v.action == "veto":
                     self._close_bracket(now, price, "brain_exit", spread)
@@ -206,7 +215,8 @@ class Agent:
                      "horizon": setup.horizon_candles, "barrier_k": setup.barrier_k,
                      "raw_direction_probs": d.direction_probs,
                      "cal_direction_probs": self.calibrator.direction_probs(d.direction_probs),
-                     "decision": d.model_dump(mode="json"), "gate": asdict(g)}
+                     "decision": d.model_dump(mode="json"), "gate": asdict(g),
+                     "decider": _name(self.decider), "rationale": notes.get(setup.name)}
             reentry_blocked = self.last_exit_ts is not None and self.last_exit_ts >= snap.last_close_ts
             if g.fire and self.bracket is None and reentry_blocked:
                 entry["skipped"] = "position closed on this candle; no re-entry until the next one"
@@ -224,12 +234,13 @@ class Agent:
                                               self.candle_index, day)
                     entry["escalation"] = v.model_dump()
                     self.journal.write("escalations", {"t": now, "setup": setup.name, "kind": "entry",
-                                                       "reason": g.escalate_reason, "verdict": v.model_dump()})
+                                                       "reason": g.escalate_reason, "verdict": v.model_dump(),
+                                                       "cost_usd": self._brain_cost(v)})
                     mult = v.size_multiplier
                 if mult > 0:
                     sign = 1 if g.direction == Direction.LONG else -1
                     qty = sign * frac * mult * equity / price
-                    fill = self._submit(qty, "entry", setup.name, now, price, spread, age)
+                    fill = self._submit(qty, "entry", setup.name, now, self._exec_price(price), spread, age)
                     entry["fill"] = asdict(fill) if fill else None
                     if fill is not None:
                         # Anchor on the decision candle's close, not wall-clock `now`: live, `now`
@@ -246,8 +257,50 @@ class Agent:
         rec["rejected_orders"] = len(self.broker.rejected)
         return rec
 
+    def _brain_cost(self, v) -> float:
+        if v.source != "brain":
+            return 0.0
+        return float(getattr(self.escalator.brain, "last_cost_usd", 0.0) or 0.0)
+
+    def _record_meta(self, rec: dict) -> dict:
+        meta = dict(getattr(self.decider, "last_meta", {}) or {})
+        for k in ("latency_ms", "model", "input_tokens", "output_tokens", "cost_usd"):
+            if k in meta:
+                rec[f"decider_{k}"] = meta[k]
+        return meta
+
+    def _run_shadows(self, snap: Snapshot, now: int) -> None:
+        """Score the same snapshot with every shadow model, for the nightly comparison."""
+        for sd in self.shadows:
+            try:
+                ds = sd.decide(snap, self.setups)
+            except Exception as e:  # a shadow must never affect trading
+                self.journal.write("errors", {"t": now, "error": f"shadow {_name(sd)}: {e}", "decider": _name(sd)})
+                continue
+            notes = (getattr(sd, "last_meta", {}) or {}).get("notes") or {}
+            spec = {s.name: s for s in self.setups}
+            for d in ds:
+                st = spec[d.setup]
+                self.journal.write("shadows", {
+                    "t": now, "setup": d.setup, "decider": _name(sd), "price": snap.price, "sig1": snap.sig1,
+                    "horizon": st.horizon_candles, "barrier_k": st.barrier_k,
+                    "raw_direction_probs": d.direction_probs, "decision": d.model_dump(mode="json"),
+                    "rationale": notes.get(d.setup)})
+
+    def _exec_price(self, decision_price: float) -> float:
+        if self.exec_price_fn is None:
+            return decision_price
+        try:
+            px = float(self.exec_price_fn())
+            return px if px > 0 else decision_price
+        except Exception:
+            return decision_price
+
     def _ctx(self, kind, setup: SetupSpec, snap: Snapshot, d: JevDecision, proposal: str, why: str):
         return EscalationContext(kind=kind, setup_name=setup.name, thesis=setup.thesis,
                                  invalidation=setup.invalidation, snapshot_text=snap.render(),
                                  decision_json=d.model_dump_json(), proposal=proposal, reason=why)
 
+
+def _name(decider) -> str:
+    return getattr(decider, "name", None) or type(decider).__name__

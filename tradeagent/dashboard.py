@@ -23,8 +23,8 @@ from .config import AgentConfig
 from .schema import SetupSpec
 
 PAGE = Path(__file__).with_name("dashboard.html")
-KINDS = ("steps", "decisions", "candles", "fills", "trades", "escalations", "errors")
-LIMITS = {"steps": 400, "decisions": 2400, "candles": 1500, "fills": 300, "trades": 300,
+KINDS = ("steps", "decisions", "shadows", "candles", "fills", "trades", "escalations", "errors")
+LIMITS = {"steps": 400, "decisions": 2400, "shadows": 2400, "candles": 1500, "fills": 300, "trades": 300,
           "escalations": 200, "errors": 100}
 
 
@@ -133,6 +133,8 @@ class DashboardData:
                          "max_daily_loss": self.cfg.risk.max_daily_loss},
                 "fee_bps": self.cfg.costs.taker_fee_bps,
                 "decider": self.cfg.decider.kind,
+                "decider_model": self.cfg.decider.claude_model if self.cfg.decider.kind == "claude" else "",
+                "shadows": list(self.cfg.decider.shadows),
                 "setups": [s.model_dump(mode="json") for s in self.setups
                            if s.enabled and s.symbol == self.product],
             },
