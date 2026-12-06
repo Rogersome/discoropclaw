@@ -52,6 +52,7 @@ class Agent:
     exec_price_fn: Optional[Callable[[], float]] = None  # fresh price for entry fills (paper)
     session: Optional[dict] = None  # us_equity: {"is_open": bool, "minutes_to_close": float} from the runner
     last_decided_close: Optional[int] = None
+    entry_block_reason: Optional[str] = None  # set by a runner, e.g. "not on today's watchlist"
 
     def __post_init__(self):
         self.setups = [s for s in self.setups if s.enabled and s.symbol == self.symbol]
@@ -158,6 +159,7 @@ class Agent:
         # Barriers first, using only candles that have closed: protects open risk even if the
         # snapshot or the decider fails below.
         self._check_barriers(candles, now, None)
+        self._maybe_flatten(now, last_px)
 
         try:
             snap = build_snapshot(now, self.symbol, candles, self._portfolio(last_px), book, trades,
@@ -274,6 +276,15 @@ class Agent:
         rec["rejected_orders"] = len(self.broker.rejected)
         return rec
 
+    def _maybe_flatten(self, now: int, price: float) -> None:
+        """Day trading (us_equity): close any position near the end of the regular session."""
+        x = self.cfg.flatten_minutes_before_close
+        if x is None or self.bracket is None or self.cfg.market != "us_equity" or self.session is None:
+            return
+        mtc = self.session.get("minutes_to_close")
+        if not self.session.get("is_open", True) or (mtc is not None and mtc <= x):
+            self._close_bracket(now, price, "end_of_day", None)
+
     def has_new_candle(self, candles: Sequence[Candle], now: int) -> bool:
         """False when no candle has closed since the last decision (market closed, feed lagging):
         the runner then skips the cycle instead of paying for a decision on stale data."""
@@ -281,6 +292,8 @@ class Agent:
         return bool(closed) and (self.last_decided_close is None or max(closed) > self.last_decided_close)
 
     def _entry_block(self, now: int) -> Optional[str]:
+        if self.entry_block_reason:
+            return self.entry_block_reason
         label = self.cfg.blackout_at(now)
         if label:
             return f"event blackout: {label}"

@@ -104,6 +104,7 @@ class AgentConfig:
     granularity_s: int = 60
     market: str = "crypto"  # "crypto" (24/7) or "us_equity" (regular session only)
     entry_cutoff_minutes: int = 15  # us_equity: no new positions this close to the close
+    flatten_minutes_before_close: Optional[int] = None  # us_equity day trading: exit this close to the close
     blackouts: List[dict] = field(default_factory=list)  # [{"start", "end", "label"}]: no new positions
     gate: GateConfig = field(default_factory=GateConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
@@ -180,6 +181,7 @@ class ScannerConfig:
     max_price: float = 200.0
     min_dollar_vol: float = 20_000_000.0
     adv_days: int = 20
+    max_daily_staleness_days: int = 5  # last daily bar older than this (calendar days): stale or delisted
     max_spread_pct: float = 0.3
     spread_missing: str = "fail"  # no quote available: "fail" or "pass" (logged as unknown either way)
     atr_days: int = 14
@@ -248,7 +250,7 @@ class ScannerConfig:
         if self.spread_missing not in ("fail", "pass"):
             raise ValueError("spread_missing must be 'fail' or 'pass'")
         for name in ("adv_days", "atr_days", "rvol_days", "rvol_min_days", "top_n", "refresh_min",
-                     "bar_minutes", "decide_top_n"):
+                     "bar_minutes", "decide_top_n", "max_daily_staleness_days"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1")
         if self.rvol_min_days > self.rvol_days:

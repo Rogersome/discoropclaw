@@ -325,6 +325,67 @@ def cmd_ui(args) -> int:
     return 0
 
 
+def _ny_moment(text: str) -> int:
+    """'YYYY-MM-DD HH:MM' in New York time, or 'now'."""
+    if text == "now":
+        return int(time.time())
+    from .scanner import ny_ts
+
+    day, hhmm = text.replace("T", " ").split(" ")
+    return ny_ts(day, hhmm[:5])
+
+
+def cmd_scan(args) -> int:
+    from .backtest import scan_at, _git_version
+    from .config import ScannerConfig
+    from .scanner import scan_record
+    from .universe import AlpacaHistory
+
+    scfg = ScannerConfig.load(args.scanner)
+    try:
+        provider = AlpacaHistory(args.cache, scfg.data_feed, scfg.bar_minutes)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        print(ALPACA_HINT, file=sys.stderr)
+        return 1
+    as_of = _ny_moment(args.at)
+    res = scan_at(provider, scfg, as_of, args.spread_check_top, news=args.news)
+    rec = scan_record(res, _git_version(), scfg.log_exclusions == "all")
+    Journal(Path(args.run_dir) / "journal").write("scans", rec)
+    print(f"\nScan {rec['as_of_utc']} ({res.phase}; data before {rec['cutoff_utc']}; config {res.config_fingerprint})")
+    print(f"{'#':>3} {'symbol':<8} {'score':>6} {'bias':<6} " + " ".join(f"{k:>9}" for k in
+          (scfg.PREMARKET_FEATURES if res.phase == 'premarket' else scfg.INTRADAY_FEATURES)))
+    for w in res.watchlist:
+        feats = scfg.PREMARKET_FEATURES if res.phase == "premarket" else scfg.INTRADAY_FEATURES
+        vals = " ".join(f"{w['features'].get(k):>9.2f}" if isinstance(w['features'].get(k), (int, float)) else f"{'n/a':>9}"
+                        for k in feats)
+        print(f"{w['rank'] or '-':>3} {w['symbol']:<8} {w['score'] if w['score'] is not None else 0:>6.3f} {w['bias']:<6} {vals}")
+    print(f"\nExcluded: {res.excluded_counts}. Full audit record appended to {Path(args.run_dir) / 'journal' / 'scans.jsonl'}"
+          f" ({provider.calls} API calls).")
+    return 0
+
+
+def cmd_backtest(args) -> int:
+    from .backtest import BacktestSettings, load_templates, run_backtest
+    from .config import ScannerConfig
+    from .universe import AlpacaHistory
+
+    scfg = ScannerConfig.load(args.scanner)
+    acfg = AgentConfig.load(args.config)
+    try:
+        provider = AlpacaHistory(args.cache, scfg.data_feed, scfg.bar_minutes)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        print(ALPACA_HINT, file=sys.stderr)
+        return 1
+    bs = BacktestSettings(days=args.days, end=args.end, slippage_pct=args.slippage_pct, fee_bps=args.fee_bps,
+                          refresh_min=args.refresh_min, news=args.news, spread_check_top=args.spread_check_top)
+    report = run_backtest(provider, scfg, acfg, load_templates(args.setups), bs, args.out)
+    print((Path(args.out) / "report.md").read_text(encoding="utf-8"))
+    print(f"Files: {args.out}/report.md, report.json, trades.csv, scans.jsonl")
+    return 0 if report else 1
+
+
 def cmd_review(args) -> int:
     from .review import what_if_markdown
 
@@ -441,6 +502,30 @@ def main(argv=None) -> int:
     ui.add_argument("--port", type=int, default=8765)
     ui.add_argument("--no-browser", action="store_true")
     ui.set_defaults(fn=cmd_ui)
+
+    sc = sub.add_parser("scan", help="stocks-in-play scan (US, Alpaca); prints the watchlist and logs an audit record")
+    sc.add_argument("--at", default="now", help="'now' or 'YYYY-MM-DD HH:MM' New York time")
+    sc.add_argument("--scanner", default=str(ROOT / "config" / "scanner_us.json"))
+    sc.add_argument("--run-dir", default="runs/scanner")
+    sc.add_argument("--cache", default="cache/alpaca")
+    sc.add_argument("--spread-check-top", type=int, default=30)
+    sc.add_argument("--news", action="store_true", help="use Alpaca news for the catalyst flag")
+    sc.set_defaults(fn=cmd_scan)
+
+    bt = sub.add_parser("backtest", help="current SPY+QQQ selection vs the scanner watchlist (US, Alpaca data)")
+    bt.add_argument("--days", type=int, default=60)
+    bt.add_argument("--end", default=None, help="last session YYYY-MM-DD (default: yesterday)")
+    bt.add_argument("--slippage-pct", type=float, default=0.05, help="per side, percent (0.05 = 0.05%%)")
+    bt.add_argument("--fee-bps", type=float, default=0.5)
+    bt.add_argument("--refresh-min", type=int, default=None, help="override the scanner's refresh interval")
+    bt.add_argument("--spread-check-top", type=int, default=30)
+    bt.add_argument("--news", action="store_true")
+    bt.add_argument("--scanner", default=str(ROOT / "config" / "scanner_us.json"))
+    bt.add_argument("--config", default=str(ROOT / "config" / "agent_us.json"))
+    bt.add_argument("--setups", default=str(ROOT / "config" / "setups_scanner.json"))
+    bt.add_argument("--cache", default="cache/alpaca")
+    bt.add_argument("--out", default="runs/backtest-scanner")
+    bt.set_defaults(fn=cmd_backtest)
 
     rv = sub.add_parser("review")
     rv.add_argument("--run-dir", required=True)

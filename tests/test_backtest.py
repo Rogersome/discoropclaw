@@ -1,0 +1,75 @@
+import json
+
+import pytest
+
+from tradeagent.backtest import BacktestSettings, instantiate, load_templates, run_backtest
+from tradeagent.config import AgentConfig, ScannerConfig
+from tradeagent.scanner import ny_ts
+
+from .synthetic_market import SyntheticHistory
+
+ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
+SCFG = ScannerConfig(min_dollar_vol=1e6, min_atr_pct=0.5, max_atr_pct=20.0, top_n=5, rvol_min_days=5)
+ACFG = AgentConfig.load(ROOT / "config" / "agent_us.json")
+TEMPLATES = load_templates(ROOT / "config" / "setups_scanner.json")
+
+
+def _run(tmp_path, provider, days=4, end=None, **kw):
+    end = end or provider.dates[-1]
+    bs = BacktestSettings(days=days, end=end, refresh_min=30, **kw)
+    return run_backtest(provider, SCFG, ACFG, TEMPLATES, bs, tmp_path, log=lambda *_: None)
+
+
+def test_templates_follow_bias():
+    s = instantiate(TEMPLATES, "BRK.B", "short")
+    assert s[0].name == "in_play_momentum_brk_b" and [d.value for d in s[0].allowed_directions] == ["short"]
+    assert instantiate(TEMPLATES, "X", "none") == []
+
+
+def test_backtest_end_to_end(tmp_path):
+    p = SyntheticHistory()
+    r = _run(tmp_path, p)
+    assert set(r["arms"]) == {"current", "scanner"}
+    assert r["sessions"] == 4
+    scans = [json.loads(line) for line in (tmp_path / "scans.jsonl").read_text().splitlines()]
+    assert scans and all(s["cutoff"] == s["as_of"] - 15 * 60 for s in scans)
+    picked = {w["symbol"] for s in scans for w in s["watchlist"]}
+    assert picked and not picked & {"SPY", "QQQ", "XLF", "PINK"}  # ETFs and OTC are filtered out
+    assert all(s["excluded"].get("S05", "").startswith(("spread_pct", "")) for s in scans)
+    # the scanner finds names that move more than the index funds
+    sel = r["selection"]
+    assert sel["scanner"]["avg_intraday_range_pct"] > sel["current"]["avg_intraday_range_pct"]
+    assert r["data"]["assets_inactive"] == 1
+    assert (tmp_path / "report.md").read_text().startswith("# Scanner backtest")
+    assert (tmp_path / "trades.csv").exists()
+
+
+def test_backtest_scans_never_see_the_future(tmp_path):
+    """Make every bar after 09:10 on the last test day 50% higher with 30x volume. The 09:25 scan
+    (cutoff 09:10) must be byte-identical; later scans are allowed to differ."""
+    base = SyntheticHistory()
+    day = base.dates[-1]
+    leaky = SyntheticHistory(future_override=(day, ny_ts(day, "09:10")))
+    a, b = tmp_path / "a", tmp_path / "b"
+    _run(a, base, days=1)
+    _run(b, leaky, days=1)
+    sa = [json.loads(x) for x in (a / "scans.jsonl").read_text().splitlines()]
+    sb = [json.loads(x) for x in (b / "scans.jsonl").read_text().splitlines()]
+    assert sa[0]["phase"] == "premarket" and sa[0] == sb[0]
+    assert sa[-1] != sb[-1]  # the change is real and visible once it is in the past
+
+
+def test_settings_validation():
+    with pytest.raises(ValueError):
+        BacktestSettings(days=0)
+
+
+def test_previous_close_is_the_regular_session_close():
+    from tradeagent.backtest import regular_close_daily
+    from tradeagent.scanner import DailyBar
+    from tradeagent.state_engine import Candle
+
+    daily = [DailyBar("2026-12-03", 10, 11, 9, 10.8, 1e6, 0), DailyBar("2026-12-04", 10, 11, 9, 10.9, 1e6, 0)]
+    c15 = {"2026-12-04": (Candle(0, 900, 10, 10, 10, 10.5, 1),)}
+    out = regular_close_daily(daily, c15)
+    assert [b.close for b in out] == [10.8, 10.5]

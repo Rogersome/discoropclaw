@@ -19,7 +19,7 @@ Two things live here:
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                                   # 133 tests, offline
+python -m pytest -q                                   # 200 tests, offline
 
 # End-to-end on synthetic data (plumbing only; says nothing about edge)
 python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
@@ -91,6 +91,42 @@ python -m tradeagent paper --product SPY,QQQ --exchange alpaca \
 - **Order flow** for stocks is estimated from price upticks and downticks, because trade prints
   carry no buy/sell side.
 - Research: `research/2026-12-06-us-equities.md`.
+
+## Stocks-in-play scanner (US)
+
+`tradeagent/scanner.py` picks the tickers to trade each day; `config/scanner_us.json` holds every
+threshold, weight, toggle and schedule.
+
+1. **Universe filters:** price $2-$200, 20-day average dollar volume >= $20M, spread <= 0.3%,
+   14-day ATR% within 1.5-12%, daily data current, and ETFs / leveraged ETFs / OTC / halted names
+   excluded (each toggleable).
+2. **Pre-market ranking (09:00-09:25 New York):** gap vs the previous regular-session close (the
+   absolute value is scored, the sign is the long/short bias), time-of-day relative volume (volume
+   since 04:00 against the average over the same clock window on the last 20 sessions, never
+   against full days) and an optional news flag. Each feature becomes a percentile rank across
+   candidates, combined with configurable weights; the top 15 make the list.
+3. **Intraday refresh** every 5 minutes with intraday relative volume and % change; tickers with an
+   open position stay on the list.
+
+**No look-ahead:** every scan cuts all its inputs at `scan time - data_lag_min` (15 min, matching
+the free plan's SIP delay) before anything else; tests feed future data at four scan times and
+prove the output does not change, and a guard test proves that check can fail. **Audit:** each
+scan appends a deterministic record to `scans.jsonl`: inputs, filter values, percentile ranks,
+scores, the list, every exclusion with its reason, the config fingerprint and the code version.
+
+```bash
+python -m tradeagent scan --at "2026-12-04 09:25"          # or --at now
+python -m tradeagent backtest --days 5                       # quick check first
+python -m tradeagent backtest --days 60                      # SPY+QQQ vs the watchlist
+```
+
+The backtest compares the current selection (SPY + QQQ) with the scanner's watchlist using the
+same entry and exit logic (`config/setups_scanner.json` templates, the offline heuristic decider,
+the gate, risk limits, flat 15 minutes before the close) and 0.05% slippage per side (configurable).
+It writes `report.md`, `report.json`, `trades.csv` and every scan's audit record. Data is cached in
+`cache/alpaca`, so re-runs are fast. Known data limits are listed at the end of every report:
+today's asset list (survivorship), spreads checked only for top-ranked names, no halt history,
+ETFs recognised by name.
 
 ## One dashboard for every run
 
@@ -222,9 +258,11 @@ looks profitable.
 ```
 tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
               loop, journal, review, data (Coinbase, Kraken, Alpaca, CSV), synth, cli,
+              scanner (stocks in play), universe (Alpaca history + cache), backtest,
               dashboard (.py server + .html page)
-tests/        one test file per module (133 tests)
+tests/        one test file per module (200 tests)
 config/       agent.json + setups.json (crypto), agent_us.json + setups_us.json (US stocks),
+              scanner_us.json + setups_scanner.json (stocks-in-play scanner and its templates),
               calibration.json (after approval)
 research/     dated market research behind the setups
 docs/SPEC.md  spec, architecture, build plan, live gate

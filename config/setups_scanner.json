@@ -1,0 +1,14 @@
+{
+  "as_of": "2026-12-06",
+  "note": "Setup templates for tickers chosen by the stocks-in-play scanner. Each template is applied to every watchlist ticker; 'follow_bias' trades only the side of the ticker's gap (pre-market) or move (intraday). Horizons count 15-minute candles.",
+  "templates": [
+    {
+      "name": "in_play_momentum",
+      "direction": "follow_bias",
+      "thesis": "The stock is in play today: a gap, unusual volume for the time of day, or news. Trade in the direction of the day's move while the momentum looks intact.",
+      "horizon_candles": 8,
+      "barrier_k": 0.75,
+      "invalidation": "The move reverses through the opening price, or volume dries up to normal levels."
+    }
+  ]
+}

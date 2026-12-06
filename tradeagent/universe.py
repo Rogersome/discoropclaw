@@ -1,0 +1,329 @@
+"""Market data for the scanner and its backtest: Alpaca's assets, calendar, multi-symbol daily and
+intraday bars, quotes, splits and news, with a disk cache.
+
+Endpoints, query names and response keys follow Alpaca's official Python SDK (alpaca-py 0.45):
+  trading  GET /v2/assets, /v2/calendar                       (paper-api.alpaca.markets)
+  data     GET /v2/stocks/bars, /v2/stocks/quotes, /v2/stocks/snapshots
+           GET /v1/corporate-actions, /v1beta1/news           (data.alpaca.markets)
+Free plan: SIP data is available except the most recent 15 minutes; IEX is real-time.
+All prices are requested RAW (adjustment=raw): see scanner.py for why.
+
+Survivorship: Alpaca's asset list is today's. Inactive assets (status=inactive) are included to
+recover some delisted names, but this is NOT a point-in-time universe. The backtest reports how
+many inactive names had data.
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
+
+from .config import parse_utc
+from .scanner import (AssetInfo, DailyBar, NewsItem, Quote, ny_date, ny_minute, ny_ts, volume_profile)
+from .state_engine import Candle
+
+DATA = "https://data.alpaca.markets"
+TRADING = "https://paper-api.alpaca.markets"
+
+
+# ------------------------------------------------------------------ what the backtest needs
+@dataclass(frozen=True)
+class Session:
+    date: str
+    open: str = "09:30"  # New York clock
+    close: str = "16:00"
+
+
+@dataclass(frozen=True)
+class DayData:
+    """One symbol on one date: intraday bars (all sessions), the cumulative volume profile and
+    15-minute regular-session candles (for the trading agent)."""
+    bars: Tuple[Candle, ...]
+    profile: Tuple[float, ...]
+    candles15: Tuple[Candle, ...]
+
+
+class HistoryProvider(Protocol):
+    def sessions(self, start: str, end: str) -> List[Session]: ...
+    def assets(self) -> List[AssetInfo]: ...
+    def daily_bars(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[DailyBar]]: ...
+    def day_data(self, symbols: Sequence[str], date: str) -> Dict[str, DayData]: ...
+    def quote_before(self, symbol: str, ts: int) -> Optional[Quote]: ...
+    def splits(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[str]]: ...
+    def news(self, symbols: Sequence[str], start_ts: int, end_ts: int) -> Optional[Dict[str, List[NewsItem]]]: ...
+
+
+# ------------------------------------------------------------------ parsing (pure, tested with fixtures)
+def parse_assets(payload: list) -> List[AssetInfo]:
+    out = []
+    for a in payload:
+        if a.get("class", "us_equity") != "us_equity":
+            continue
+        out.append(AssetInfo(a["symbol"], a.get("name") or "", a.get("exchange") or "", a.get("status") or "",
+                             bool(a.get("tradable", False))))
+    return sorted(out, key=lambda x: x.symbol)
+
+
+def parse_calendar(payload: list) -> List[Session]:
+    return [Session(d["date"], d.get("open", "09:30"), d.get("close", "16:00")) for d in payload]
+
+
+def parse_daily(bars_by_symbol: Dict[str, list]) -> Dict[str, List[DailyBar]]:
+    out = {}
+    for sym, rows in bars_by_symbol.items():
+        items = []
+        for b in rows:
+            d = ny_date(parse_utc(b["t"]))
+            items.append(DailyBar(d, float(b["o"]), float(b["h"]), float(b["l"]), float(b["c"]), float(b["v"]),
+                                  ny_ts(d, "20:00")))
+        out[sym] = sorted(items, key=lambda x: x.date)
+    return out
+
+
+def parse_intraday(bars_by_symbol: Dict[str, list], minutes: int) -> Dict[str, List[Candle]]:
+    out = {}
+    for sym, rows in bars_by_symbol.items():
+        items = []
+        for b in rows:
+            t = parse_utc(b["t"])  # bar start
+            items.append(Candle(t, t + minutes * 60, float(b["o"]), float(b["h"]), float(b["l"]), float(b["c"]),
+                                float(b["v"])))
+        out[sym] = sorted(items, key=lambda c: c.ts_open)
+    return out
+
+
+def parse_splits(payload: dict) -> Dict[str, List[str]]:
+    ca = payload.get("corporate_actions") or {}
+    out: Dict[str, List[str]] = {}
+    for kind in ("forward_splits", "reverse_splits"):
+        for r in ca.get(kind) or []:
+            out.setdefault(r["symbol"], []).append(str(r["ex_date"])[:10])
+    return {k: sorted(set(v)) for k, v in out.items()}
+
+
+def parse_news(items: list, wanted: Iterable[str]) -> Dict[str, List[NewsItem]]:
+    wanted = set(wanted)
+    out: Dict[str, List[NewsItem]] = {s: [] for s in wanted}
+    for n in items:
+        ts = parse_utc(n["created_at"])
+        for s in n.get("symbols") or []:
+            if s in wanted:
+                out[s].append(NewsItem(ts, (n.get("headline") or "")[:200]))
+    return {s: sorted(v, key=lambda x: x.ts) for s, v in out.items()}
+
+
+def parse_latest_quote(payload: dict, symbol: str) -> Optional[Quote]:
+    rows = (payload.get("quotes") or {}).get(symbol) or []
+    if isinstance(rows, dict):
+        rows = [rows]
+    for q in rows:
+        if q.get("bp") and q.get("ap"):
+            return Quote(parse_utc(q["t"]), float(q["bp"]), float(q["ap"]))
+    return None
+
+
+def aggregate_regular(bars: Sequence[Candle], date: str, minutes: int, session: Session) -> Tuple[Candle, ...]:
+    """Regular-session candles of `minutes` built from smaller bars (gaps leave no candle)."""
+    t0, t1 = ny_ts(date, session.open), ny_ts(date, session.close)
+    buckets: Dict[int, List[Candle]] = {}
+    for b in bars:
+        if t0 <= b.ts_open and b.ts_close <= t1:
+            k = t0 + (b.ts_open - t0) // (minutes * 60) * (minutes * 60)
+            buckets.setdefault(k, []).append(b)
+    out = []
+    for k in sorted(buckets):
+        bs = sorted(buckets[k], key=lambda c: c.ts_open)
+        out.append(Candle(k, min(k + minutes * 60, t1), bs[0].open, max(c.high for c in bs), min(c.low for c in bs),
+                          bs[-1].close, sum(c.volume for c in bs)))
+    return tuple(out)
+
+
+def to_day_data(bars: Sequence[Candle], date: str, bar_minutes: int, session: Session) -> DayData:
+    return DayData(tuple(bars), volume_profile(bars, date, bar_minutes), aggregate_regular(bars, date, 15, session))
+
+
+# ------------------------------------------------------------------ Alpaca client with cache
+class AlpacaHistory:
+    """HistoryProvider backed by Alpaca. Needs APCA_API_KEY_ID / APCA_API_SECRET_KEY."""
+
+    def __init__(self, cache_dir: str | Path = "cache/alpaca", feed: str = "sip", bar_minutes: int = 5,
+                 timeout_s: float = 30.0, per_minute: int = 180, chunk: int = 100, log: Callable[[str], None] = print):
+        import requests
+
+        key, secret = os.environ.get("APCA_API_KEY_ID"), os.environ.get("APCA_API_SECRET_KEY")
+        if not key or not secret:
+            raise ValueError("set APCA_API_KEY_ID and APCA_API_SECRET_KEY (free Alpaca paper account)")
+        self.http = requests.Session()
+        self.http.headers.update({"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret})
+        self.cache = Path(cache_dir)
+        self.feed, self.bar_minutes, self.timeout_s, self.chunk = feed, bar_minutes, timeout_s, chunk
+        self.min_gap = 60.0 / per_minute
+        self._last = 0.0
+        self.calls = 0
+        self.log = log
+        self._sessions: Dict[str, Session] = {}
+
+    # -- plumbing
+    def _get(self, url: str, params: dict):
+        for attempt in range(6):
+            wait = self._last + self.min_gap - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            self._last = time.time()
+            self.calls += 1
+            r = self.http.get(url, params=params, timeout=self.timeout_s)
+            if r.status_code == 429 or r.status_code >= 500:
+                time.sleep(float(r.headers.get("Retry-After") or 2 ** attempt))
+                continue
+            if r.status_code in (401, 403):
+                raise ValueError(f"Alpaca refused the request (HTTP {r.status_code}): {r.text[:200]}")
+            if r.status_code == 422 and "subscription" in r.text.lower():
+                raise ValueError(f"your Alpaca data plan does not allow this request: {r.text[:200]}")
+            r.raise_for_status()
+            return r.json()
+        raise RuntimeError(f"Alpaca kept failing for {url}")
+
+    def _paged(self, url: str, params: dict, key: str) -> dict:
+        """Follow next_page_token; merge `key` (dict of lists, or list) across pages."""
+        params = dict(params)
+        merged = None
+        while True:
+            page = self._get(url, params)
+            part = page.get(key)
+            if isinstance(part, dict):
+                merged = merged or {}
+                for k, v in part.items():
+                    if isinstance(v, list):
+                        merged.setdefault(k, []).extend(v)
+                    else:
+                        merged[k] = v
+            elif isinstance(part, list):
+                merged = (merged or []) + part
+            tok = page.get("next_page_token")
+            if not tok:
+                return merged if merged is not None else ({} if key != "news" else [])
+            params["page_token"] = tok
+
+    @staticmethod
+    def _final(end) -> bool:
+        """Only data that can no longer change is cached: windows that ended over 2 hours ago."""
+        ts = end if isinstance(end, (int, float)) else parse_utc(end if "T" in str(end) else f"{end}T23:59:59-05:00")
+        return ts < time.time() - 2 * 3600
+
+    def _cached(self, kind: str, params: dict, fetch: Callable[[], object], keep: bool = True):
+        key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:24]
+        path = self.cache / kind / f"{key}.json.gz"
+        if path.exists():
+            with gzip.open(path, "rt", encoding="utf-8") as f:
+                return json.load(f)
+        data = fetch()
+        if keep:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            with gzip.open(tmp, "wt", encoding="utf-8") as f:
+                json.dump(data, f)
+            tmp.replace(path)
+        return data
+
+    def _chunks(self, symbols: Sequence[str], n: Optional[int] = None):
+        n = n or self.chunk
+        s = sorted(set(symbols))
+        for i in range(0, len(s), n):
+            yield s[i:i + n]
+
+    # -- HistoryProvider
+    def sessions(self, start: str, end: str) -> List[Session]:
+        rows = self._cached("calendar", {"start": start, "end": end},
+                            lambda: self._get(f"{TRADING}/v2/calendar", {"start": start, "end": end}))
+        out = parse_calendar(rows)
+        self._sessions.update({s.date: s for s in out})
+        return out
+
+    def assets(self) -> List[AssetInfo]:
+        today = time.strftime("%Y-%m-%d")
+        out = []
+        for status in ("active", "inactive"):
+            rows = self._cached("assets", {"status": status, "day": today},
+                                lambda st=status: self._get(f"{TRADING}/v2/assets",
+                                                            {"status": st, "asset_class": "us_equity"}))
+            out += parse_assets(rows)
+        return out
+
+    def daily_bars(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[DailyBar]]:
+        out: Dict[str, List[DailyBar]] = {}
+        chunks = list(self._chunks(symbols, 200))
+        for i, chunk in enumerate(chunks):
+            params = {"symbols": ",".join(chunk), "timeframe": "1Day", "start": start, "end": end,
+                      "adjustment": "raw", "feed": self.feed, "limit": 10000}
+            raw = self._cached("daily", params, lambda p=params: self._paged(f"{DATA}/v2/stocks/bars", p, "bars"),
+                               keep=self._final(end))
+            out.update(parse_daily(raw))
+            if (i + 1) % 10 == 0:
+                self.log(f"  daily bars: {i + 1}/{len(chunks)} symbol groups")
+        return out
+
+    def day_data(self, symbols: Sequence[str], date: str) -> Dict[str, DayData]:
+        """All of `date`'s intraday bars for `symbols`, summarised and cached per (date, chunk)."""
+        session = self._sessions.get(date) or Session(date)
+        out: Dict[str, DayData] = {}
+        start, end = ny_ts(date, "04:00"), ny_ts(date, "20:00")
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        for chunk in self._chunks(symbols):
+            params = {"symbols": ",".join(chunk), "timeframe": f"{self.bar_minutes}Min", "start": iso(start),
+                      "end": iso(end), "adjustment": "raw", "feed": self.feed, "limit": 10000}
+
+            def fetch(p=params):
+                bars = parse_intraday(self._paged(f"{DATA}/v2/stocks/bars", p, "bars"), self.bar_minutes)
+                return {s: [[c.ts_open, c.open, c.high, c.low, c.close, c.volume] for c in bs] for s, bs in bars.items()}
+            raw = self._cached("intraday", params, fetch, keep=self._final(end))
+            for sym in chunk:
+                rows = raw.get(sym) or []
+                bars = [Candle(int(r[0]), int(r[0]) + self.bar_minutes * 60, r[1], r[2], r[3], r[4], r[5]) for r in rows]
+                out[sym] = to_day_data(bars, date, self.bar_minutes, session)
+        return out
+
+    def quote_before(self, symbol: str, ts: int) -> Optional[Quote]:
+        params = {"symbols": symbol, "end": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts - 1)),
+                  "start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts - 3 * 3600)),
+                  "limit": 1, "sort": "desc", "feed": self.feed}
+        raw = self._cached("quotes", params, lambda: self._get(f"{DATA}/v2/stocks/quotes", params),
+                           keep=self._final(ts))
+        return parse_latest_quote(raw, symbol)
+
+    def splits(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[str]]:
+        out: Dict[str, List[str]] = {}
+        for chunk in self._chunks(symbols, 100):
+            params = {"symbols": ",".join(chunk), "types": "forward_split,reverse_split", "start": start,
+                      "end": end, "limit": 1000}
+
+            def fetch(p=params):
+                return {"corporate_actions": self._paged(f"{DATA}/v1/corporate-actions", p, "corporate_actions")}
+            out.update(parse_splits(self._cached("splits", params, fetch, keep=self._final(end))))
+        return out
+
+    def news(self, symbols: Sequence[str], start_ts: int, end_ts: int) -> Optional[Dict[str, List[NewsItem]]]:
+        out: Dict[str, List[NewsItem]] = {}
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        for chunk in self._chunks(symbols, 50):
+            params = {"symbols": ",".join(chunk), "start": iso(start_ts), "end": iso(end_ts), "limit": 50,
+                      "sort": "asc"}
+            raw = self._cached("news", params, lambda p=params: self._paged(f"{DATA}/v1beta1/news", p, "news"),
+                               keep=self._final(end_ts))
+            out.update(parse_news(raw, chunk))
+        return out
+
+
+# ------------------------------------------------------------------ helpers shared with the backtest
+def session_minutes(session: Session) -> Tuple[int, int]:
+    h, m = session.open.split(":")
+    h2, m2 = session.close.split(":")
+    return int(h) * 60 + int(m), int(h2) * 60 + int(m2)
+
+
+def minutes_to_close(ts: int, session: Session) -> float:
+    return session_minutes(session)[1] - ny_minute(ts)

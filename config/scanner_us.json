@@ -3,6 +3,7 @@
   "max_price": 200.0,
   "min_dollar_vol": 20000000.0,
   "adv_days": 20,
+  "max_daily_staleness_days": 5,
   "max_spread_pct": 0.3,
   "spread_missing": "fail",
   "atr_days": 14,

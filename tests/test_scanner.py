@@ -8,6 +8,7 @@ import pytest
 from tradeagent.config import ScannerConfig
 from tradeagent.scanner import (AssetInfo, DailyBar, NewsItem, Quote, TickerData, atr_pct, avg_dollar_volume,
                                 bias, classify_asset, filter_asset_type, filter_atr, filter_dollar_volume,
+                                filter_history,
                                 filter_halted, filter_price, filter_spread, filter_symbol_lists, ny_date,
                                 ny_minute, ny_ts, percentile_ranks, run_scan, scan_record, scan_schedule,
                                 score_candidates, spread_pct, time_of_day_rvol, truncate, volume_profile)
@@ -352,3 +353,16 @@ def test_config_validation_and_loading(tmp_path):
         ScannerConfig.load(p)
     from pathlib import Path
     assert ScannerConfig.load(Path(__file__).resolve().parent.parent / "config" / "scanner_us.json") == ScannerConfig()
+
+
+@pytest.mark.parametrize("last,ok", [("2026-12-03", True), ("2026-11-29", True), ("2026-11-28", False), (None, False)])
+def test_filter_history_rejects_stale_or_missing_daily_data(last, ok):
+    daily = [DailyBar(last, 1, 1, 1, 1, 1, 0)] if last else []
+    assert filter_history(daily, SCAN_DATE, CFG).passed is ok
+
+
+def test_delisted_name_with_old_data_is_excluded():
+    td = make_stock("GONE")
+    stale = dataclasses.replace(td, daily=tuple(b for b in td.daily if b.date < "2026-11-20"))
+    res = run_scan(AS_OF, {"GONE": stale}, CFG)
+    assert res.excluded["GONE"].startswith("history")

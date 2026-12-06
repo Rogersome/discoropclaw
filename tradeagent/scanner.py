@@ -117,6 +117,13 @@ def ny_ts(date: str, hhmm: str) -> int:
     return int(dt.datetime(y, m, d, h, mi, tzinfo=_ny()).timestamp())
 
 
+@lru_cache(maxsize=8192)
+def day_bounds(date: str) -> Tuple[int, int]:
+    """[start, end) of a New York calendar date in unix seconds."""
+    nxt = (dt.date.fromisoformat(date) + dt.timedelta(days=1)).isoformat()
+    return ny_ts(date, "00:00"), ny_ts(nxt, "00:00")
+
+
 def _hm(minutes: float) -> str:
     m = int(minutes)
     return f"{m // 60:02d}:{m % 60:02d}"
@@ -145,8 +152,12 @@ def prev_close(td: TickerData) -> Optional[float]:
 
 def last_price(td: TickerData, scan_date: str) -> Optional[float]:
     """Latest trade price today (any session); None if nothing has traded yet today."""
-    today = [b for b in td.bars if ny_date(b.ts_open) == scan_date and b.volume > 0]
-    return max(today, key=lambda b: b.ts_close).close if today else None
+    d0, d1 = day_bounds(scan_date)
+    best = None
+    for b in td.bars:
+        if d0 <= b.ts_open < d1 and b.volume > 0 and (best is None or b.ts_close > best.ts_close):
+            best = b
+    return best.close if best else None
 
 
 def avg_dollar_volume(daily: Sequence[DailyBar], days: int) -> Optional[float]:
@@ -180,21 +191,28 @@ def window_volume(bars: Sequence[Candle], date: str, start_hhmm: str, end_ts: in
     """Volume of bars on `date` that opened at or after start and closed at or before end_ts.
     Returns (volume, number of bars)."""
     t0 = ny_ts(date, start_hhmm)
-    sel = [b for b in bars if b.ts_open >= t0 and b.ts_close <= end_ts and ny_date(b.ts_open) == date]
-    return sum(b.volume for b in sel), len(sel)
+    d1 = day_bounds(date)[1]
+    vol, n = 0.0, 0
+    for b in bars:
+        if t0 <= b.ts_open < d1 and b.ts_close <= end_ts:
+            vol += b.volume
+            n += 1
+    return vol, n
 
 
 PROFILE_START = "04:00"
+_PROFILE_START_MIN = 4 * 60
 
 
 def volume_profile(bars: Sequence[Candle], date: str, bar_minutes: int) -> Tuple[float, ...]:
     """Cumulative volume at the end of each `bar_minutes` slot of `date`, from 04:00 to 20:00
     New York. Slot i covers [04:00 + i*bar_minutes, 04:00 + (i+1)*bar_minutes)."""
     t0 = ny_ts(date, PROFILE_START)
-    n = (20 * 60 - _hhmm(PROFILE_START)) // bar_minutes
+    d1 = day_bounds(date)[1]
+    n = (20 * 60 - _PROFILE_START_MIN) // bar_minutes
     per = [0.0] * n
     for b in bars:
-        if ny_date(b.ts_open) != date or b.ts_open < t0:
+        if not t0 <= b.ts_open < d1:
             continue
         i = int((b.ts_close - t0 - 1) // (bar_minutes * 60))  # the slot in which the bar closed
         if 0 <= i < n:
@@ -209,7 +227,7 @@ def volume_profile(bars: Sequence[Candle], date: str, bar_minutes: int) -> Tuple
 def _profile_window(profile: Sequence[float], bar_minutes: int, start_hhmm: str, end_min: float) -> float:
     """Volume of bars that opened at or after start_hhmm and closed by end_min, from a profile."""
     def cum_by(minute: float) -> float:
-        k = int((minute - _hhmm(PROFILE_START)) // bar_minutes)  # complete slots by `minute`
+        k = int((minute - _PROFILE_START_MIN) // bar_minutes)  # complete slots by `minute`
         return profile[min(k, len(profile)) - 1] if k > 0 else 0.0
     return max(0.0, cum_by(end_min) - cum_by(_hhmm(start_hhmm)))
 
@@ -224,7 +242,7 @@ def time_of_day_rvol(td: TickerData, scan_date: str, cutoff: int, start_hhmm: st
     base = []
     sessions = [b.date for b in td.daily][-days:]
     profiles = dict(td.profiles)
-    have = {ny_date(b.ts_open) for b in td.bars}
+    have = {ny_date(b.ts_open) for b in td.bars} if len(profiles) < len(sessions) else set()
     for d in sessions:
         if d in profiles:
             if profiles[d] and profiles[d][-1] > 0:
@@ -287,6 +305,16 @@ def filter_asset_type(asset: AssetInfo, cfg: ScannerConfig) -> FilterResult:
     return FilterResult("asset_type", True, None)
 
 
+def filter_history(daily: Sequence[DailyBar], scan_date: str, cfg: ScannerConfig) -> FilterResult:
+    """Daily data must be current: a last bar older than max_daily_staleness_days calendar days
+    means a stale feed, a long halt or a delisting."""
+    if not daily:
+        return FilterResult("history", False, None, "no daily bars")
+    age = (dt.date.fromisoformat(scan_date) - dt.date.fromisoformat(daily[-1].date)).days
+    ok = age <= cfg.max_daily_staleness_days
+    return FilterResult("history", ok, float(age), "" if ok else f"last daily bar {age} days old")
+
+
 def filter_price(price: Optional[float], cfg: ScannerConfig) -> FilterResult:
     if price is None:
         return FilterResult("price", False, None, "no price")
@@ -325,9 +353,8 @@ def filter_halted(td: TickerData, cutoff: int, scan_date: str, cfg: ScannerConfi
         return FilterResult("halted", False, None, "not tradable")
     m = ny_minute(cutoff)
     if OPEN_MIN + cfg.halt_stale_min <= m <= CLOSE_MIN and ny_date(cutoff) == scan_date:
-        today = [b for b in td.bars if ny_date(b.ts_open) == scan_date and b.volume > 0
-                 and b.ts_open >= ny_ts(scan_date, "09:30")]
-        last = max((b.ts_close for b in today), default=None)
+        t_open, d1 = ny_ts(scan_date, "09:30"), day_bounds(scan_date)[1]
+        last = max((b.ts_close for b in td.bars if t_open <= b.ts_open < d1 and b.volume > 0), default=None)
         if last is None or cutoff - last > cfg.halt_stale_min * 60:
             return FilterResult("halted", False, None, f"no regular-session trade for {cfg.halt_stale_min}+ min")
     return FilterResult("halted", True, None)
@@ -342,6 +369,7 @@ def stage1(td: TickerData, scan_date: str, cutoff: int, cfg: ScannerConfig) -> T
     checks = [
         lambda: filter_symbol_lists(td.asset, cfg),
         lambda: filter_asset_type(td.asset, cfg),
+        lambda: filter_history(td.daily, scan_date, cfg),
         lambda: filter_price(ref_price, cfg),
         lambda: filter_dollar_volume(avg_dollar_volume(td.daily, cfg.adv_days), cfg),
         lambda: filter_atr(atr_pct(td.daily, cfg.atr_days, td.split_dates), cfg),

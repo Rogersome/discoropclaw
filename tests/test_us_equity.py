@@ -239,3 +239,25 @@ def test_alpaca_feed_needs_keys(monkeypatch):
                                "next_open": "2026-12-07T09:30:00-05:00", "next_close": "2026-12-04T16:00:00-05:00"}
     c = f.clock()
     assert c["is_open"] and c["minutes_to_close"] == pytest.approx(360)
+
+
+def test_flatten_before_close_and_runner_entry_block(tmp_path):
+    cs = _stock_candles()
+    i = 26 + 10
+    agent = _us_agent(tmp_path, Scripted(lambda n, s: make_decision(s, p=0.8)), flatten_minutes_before_close=15)
+    agent.setups = [make_setup("s1", symbol="BTC-USD", horizon=40, k=10.0)]
+    agent.session = {"is_open": True, "minutes_to_close": 200}
+    agent.on_candle(cs[i].ts_close, cs[: i + 1])
+    assert agent.bracket is not None
+    agent.decider = Failing()
+    agent.session = {"is_open": True, "minutes_to_close": 15}
+    agent.on_candle(cs[i + 1].ts_close, cs[: i + 2])
+    assert agent.bracket is None
+    assert [f["reason"] for f in agent.journal.read("fills")][-1].startswith("exit:end_of_day")
+    # a runner can block new entries (e.g. the ticker left the watchlist)
+    blocked = _us_agent(tmp_path, Scripted(lambda n, s: make_decision(s, p=0.8)))
+    blocked.session = {"is_open": True, "minutes_to_close": 200}
+    blocked.entry_block_reason = "not on the watchlist"
+    blocked.on_candle(cs[i].ts_close, cs[: i + 1])
+    assert blocked.bracket is None
+    assert next(blocked.journal.read("decisions"))["gate"]["reasons"][0] == "not on the watchlist"
