@@ -19,7 +19,7 @@ Two things live here:
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                                   # 107 tests, offline
+python -m pytest -q                                   # 111 tests, offline
 
 # End-to-end on synthetic data (plumbing only; says nothing about edge)
 python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
@@ -115,6 +115,13 @@ show what was actually recorded). Opus escalations are separate and capped at 24
 its speed and its cost, or the error and how to fix it. Each candle prints one summary line.
 Paper entries fill at the live price after the model has answered, not the price before it.
 
+**What-if thresholds.** `review` replays every forecast, traded or not, as the trade a gate with
+another confidence threshold (always, 40% ... 70%) would have opened, one at a time, with fees and
+slippage charged, and prints the result. Each table starts with the typical bracket size against the
+round-trip cost: when a trade that hits its target still loses money, no threshold can help, and the
+fix is a longer horizon (bigger moves) or lower fees. This is how the system learns from the trades it
+did not take.
+
 **Comparing models.** `review` adds a table with every model's Brier score on the same candles.
 Whichever model beats the base rates over a few hundred resolved decisions earns the right to
 drive trades; possibly none will.
@@ -183,7 +190,7 @@ looks profitable.
 tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
               loop, journal, review, data (Coinbase, Kraken, CSV), synth, cli,
               dashboard (.py server + .html page)
-tests/        one test file per module (107 tests)
+tests/        one test file per module (111 tests)
 config/       agent.json (limits), setups.json (finalists), calibration.json (after approval)
 research/     dated market research behind the setups
 docs/SPEC.md  spec, architecture, build plan, live gate

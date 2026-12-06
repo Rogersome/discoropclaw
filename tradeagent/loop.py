@@ -216,7 +216,8 @@ class Agent:
                      "raw_direction_probs": d.direction_probs,
                      "cal_direction_probs": self.calibrator.direction_probs(d.direction_probs),
                      "decision": d.model_dump(mode="json"), "gate": asdict(g),
-                     "decider": _name(self.decider), "rationale": notes.get(setup.name)}
+                     "decider": _name(self.decider), "rationale": notes.get(setup.name),
+                     "spread_bps": spread, "candle_close": snap.last_close_ts}
             reentry_blocked = self.last_exit_ts is not None and self.last_exit_ts >= snap.last_close_ts
             if g.fire and self.bracket is None and reentry_blocked:
                 entry["skipped"] = "position closed on this candle; no re-entry until the next one"
@@ -283,7 +284,8 @@ class Agent:
                 st = spec[d.setup]
                 self.journal.write("shadows", {
                     "t": now, "setup": d.setup, "decider": _name(sd), "price": snap.price, "sig1": snap.sig1,
-                    "horizon": st.horizon_candles, "barrier_k": st.barrier_k,
+                    "horizon": st.horizon_candles, "barrier_k": st.barrier_k, "spread_bps": snap.spread_bps,
+                    "candle_close": snap.last_close_ts,
                     "raw_direction_probs": d.direction_probs, "decision": d.model_dump(mode="json"),
                     "rationale": notes.get(d.setup)})
 

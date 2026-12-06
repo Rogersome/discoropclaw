@@ -56,6 +56,21 @@ def _reason_key(reason: str) -> str:
     return "other"
 
 
+def infer_granularity(candles: Sequence[dict]) -> int:
+    opens = sorted({c["ts_open"] for c in candles})
+    diffs = Counter(b - a for a, b in zip(opens, opens[1:]))
+    return diffs.most_common(1)[0][0] if diffs else 60
+
+
+def anchor_ts(rec: dict, granularity_s: int) -> int:
+    """The close of the candle a decision was made on. Live decisions are stamped a few seconds
+    after that close, and the next candle opens exactly at it, so labelling must start there."""
+    if rec.get("candle_close") is not None:
+        return int(rec["candle_close"])
+    t = int(rec["t"])
+    return t - t % granularity_s
+
+
 def brier(probs: Dict[str, float], outcome: str) -> float:
     return sum((probs[k] - (1.0 if k == outcome else 0.0)) ** 2 for k in CLASSES)
 
@@ -135,6 +150,7 @@ class ReviewResult:
                 lines.append(f"| {name} | {r['n']} | {r['climatology']:.4f} | " + " | ".join(cells) + " |")
             lines += ["", "Lower Brier is better; skill above 0 beats always forecasting the base rates. "
                       "Differences on fewer than a few hundred decisions are mostly noise."]
+        lines += what_if_markdown(m.get("what_if") or {}, m.get("what_if_settings") or {})
         f = m["fills"]
         lines += ["", f"Model spend recorded in this journal: ${m.get('model_cost_usd', 0):.2f} (estimate).",
                   "", "## Fills and trades", "",
@@ -150,6 +166,137 @@ class ReviewResult:
         lines += ["", "## Proposal (needs operator approval)", "", "```json",
                   json.dumps(self.proposal, indent=2), "```"]
         return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ what-if
+WHATIF_THRESHOLDS = (0.0, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70)
+
+
+def simulate_trade(direction: str, t: int, price: float, sig1: float, horizon: int, barrier_k: float,
+                   future: Sequence[dict]) -> Optional[Tuple[int, float]]:
+    """Play out a bracket trade opened at `price` when the candle ending at t closed, with the
+    agent's own rules: stop checked first inside a candle, gap-through stops fill at the open,
+    time exit at the close of the last candle. Returns (exit_ts, gross return) or None if the
+    horizon has not finished yet."""
+    if not (sig1 > 0 and price > 0) or len(future) < horizon:
+        return None
+    b = barrier_k * sig1 * math.sqrt(horizon)
+    up, dn = price * math.exp(b), price * math.exp(-b)
+    sign = 1 if direction == "long" else -1
+    tp, sl = (up, dn) if sign > 0 else (dn, up)
+    for c in future[:horizon]:
+        if sign > 0:
+            if c["low"] <= sl:
+                return c["ts_open"], min(c["open"], sl) / price - 1
+            if c["high"] >= tp:
+                return c["ts_open"], tp / price - 1
+        else:
+            if c["high"] >= sl:
+                return c["ts_open"], -(max(c["open"], sl) / price - 1)
+            if c["low"] <= tp:
+                return c["ts_open"], -(tp / price - 1)
+    last = future[horizon - 1]
+    return last["ts_open"], sign * (last["close"] / price - 1)
+
+
+def what_if(records: Sequence[dict], candles: Sequence[dict], allowed: Dict[str, Sequence[str]],
+            round_trip_cost: float, min_quality: int = 2,
+            thresholds: Sequence[float] = WHATIF_THRESHOLDS) -> Dict[str, List[dict]]:
+    """For each setup and confidence threshold: the trades a gate with that threshold would have
+    taken, one at a time (no new trade until the previous one closed, as the agent does), with
+    fees and slippage charged. Probabilities are each model's raw ones."""
+    import bisect
+
+    cs = sorted(candles, key=lambda c: c["ts_open"])
+    opens = [c["ts_open"] for c in cs]
+    by_setup: Dict[str, List[dict]] = defaultdict(list)
+    for r in records:
+        by_setup[r["setup"]].append(r)
+    out: Dict[str, List[dict]] = {}
+    for setup, recs in sorted(by_setup.items()):
+        recs = sorted(recs, key=lambda r: r["t"])
+        dirs = [d for d in allowed.get(setup, ("long", "short")) if d in ("long", "short")]
+        rows = []
+        for thr in thresholds:
+            res = {}
+            for variant, need_quality in (("any", False), ("quality", True)):
+                rets, busy_until = [], -1
+                for r in recs:
+                    t0 = r.get("t0", r["t"])
+                    if t0 <= busy_until:
+                        continue
+                    probs = r["raw_direction_probs"]
+                    d = max(dirs, key=lambda x: probs[x])
+                    if thr > 0 and not probs[d] > thr:
+                        continue
+                    if need_quality and r["decision"]["setup_quality"] < min_quality:
+                        continue
+                    future = cs[bisect.bisect_left(opens, t0):]
+                    sim = simulate_trade(d, t0, r["price"], r["sig1"], r["horizon"], r["barrier_k"], future)
+                    if sim is None:
+                        break  # later decisions cannot be resolved either
+                    exit_ts, gross = sim
+                    cost = round_trip_cost + (r.get("spread_bps") or 0.0) / 1e4
+                    rets.append(gross - cost)
+                    busy_until = exit_ts
+                n = len(rets)
+                mean = sum(rets) / n if n else 0.0
+                sd = (sum((x - mean) ** 2 for x in rets) / (n - 1)) ** 0.5 if n > 1 else 0.0
+                res[variant] = {"trades": n, "wins": sum(x > 0 for x in rets), "mean": mean,
+                                "se": sd / n ** 0.5 if n > 1 else 0.0, "total": sum(rets)}
+            rows.append({"threshold": thr, **res})
+        bs = sorted(r["barrier_k"] * r["sig1"] * math.sqrt(r["horizon"]) for r in recs if r["sig1"] > 0)
+        med = bs[len(bs) // 2] if bs else 0.0
+        out[setup] = {"rows": rows, "median_bracket": med,
+                      "target_net": math.exp(med) - 1 - round_trip_cost,
+                      "stop_net": math.exp(-med) - 1 - round_trip_cost}
+    return out
+
+
+def _what_if_all(decisions, shadows, candles, allowed, cost, min_quality) -> Dict[str, dict]:
+    by_model: Dict[str, List[dict]] = defaultdict(list)
+    for d in decisions:
+        by_model[d.get("decider", "heuristic")].append(d)
+    for d in shadows:
+        by_model[d["decider"]].append(d)
+    return {m: what_if(recs, candles, allowed, cost, min_quality) for m, recs in sorted(by_model.items())}
+
+
+def what_if_markdown(wi: Dict[str, dict], settings: dict) -> List[str]:
+    if not wi:
+        return []
+    cur = settings.get("current_threshold", 0.6)
+    lines = ["", "## What-if: other confidence thresholds", "",
+             f"Every forecast replayed as the trade a gate with that threshold would have opened, one "
+             f"trade at a time per setup, using the real later prices, with "
+             f"{settings.get('round_trip_cost', 0):.2%} round-trip fees and slippage (plus the spread, "
+             f"where recorded). \"Always\" trades every chance in the setup's best direction: it "
+             f"shows what fees cost with no skill at all. \"+ quality\" also requires setup quality "
+             f">= {settings.get('min_quality', 2)}.", ""]
+    for model, per_setup in wi.items():
+        for setup, info in per_setup.items():
+            rows = info["rows"]
+            lines += [f"**{model} · {setup}**: typical bracket ±{info['median_bracket']:.2%}, so a trade "
+                      f"that hits its target nets {info['target_net']:+.2%} and one that hits its stop nets "
+                      f"{info['stop_net']:+.2%} after costs." + (" Even winners lose money at this size."
+                                                                 if info["target_net"] <= 0 else ""), "",
+                      "| Min confidence | Trades | Profitable after costs | Avg net per trade (± se) | Total | "
+                      "+ quality: trades | avg net | total |",
+                      "|---|---|---|---|---|---|---|---|"]
+            for r in rows:
+                a, q = r["any"], r["quality"]
+                label = "always" if r["threshold"] == 0 else f"> {r['threshold']:.0%}"
+                if abs(r["threshold"] - cur) < 1e-9:
+                    label += " (current)"
+                win = f"{a['wins'] / a['trades']:.0%}" if a["trades"] else "-"
+                avg = f"{a['mean']:+.2%} (± {a['se']:.2%})" if a["trades"] else "-"
+                lines.append(f"| {label} | {a['trades']} | {win} | {avg} | {a['total']:+.2%} | {q['trades']} | "
+                             + (f"{q['mean']:+.2%}" if q["trades"] else "-") + f" | {q['total']:+.2%} |")
+            lines.append("")
+    lines += ["Read this with care: with fewer than about 50 trades in a row, the differences are mostly "
+              "noise, and picking the best-looking threshold from this table overfits. Look for a "
+              "pattern that holds across days and across both setups.", ""]
+    return lines
 
 
 def compare_models(decisions: Sequence[dict], shadows: Sequence[dict], candles: Sequence[dict]) -> dict:
@@ -168,7 +315,7 @@ def compare_models(decisions: Sequence[dict], shadows: Sequence[dict], candles: 
         if set(recs) != set(models):
             continue  # not every model scored this candle
         any_rec = next(iter(recs.values()))
-        y = label_decision(t, any_rec["price"], any_rec["sig1"], any_rec["horizon"], any_rec["barrier_k"], candles)
+        y = label_decision(any_rec.get("t0", t), any_rec["price"], any_rec["sig1"], any_rec["horizon"], any_rec["barrier_k"], candles)
         if y in (None, "ambiguous"):
             continue
         row = per_setup.setdefault(setup, {"n": 0, "outcomes": [], "bs": defaultdict(float)})
@@ -189,12 +336,20 @@ def compare_models(decisions: Sequence[dict], shadows: Sequence[dict], candles: 
     return {"models": models, "per_setup": out}
 
 
-def run_review(journal: Journal, min_resolved_for_calibration: int = 200) -> ReviewResult:
+def run_review(journal: Journal, min_resolved_for_calibration: int = 200,
+               allowed: Optional[Dict[str, Sequence[str]]] = None, round_trip_cost: float = 0.0016,
+               current_threshold: float = 0.60, min_quality: int = 2) -> ReviewResult:
+    """`allowed` maps setup -> allowed directions (from setups.json); `round_trip_cost` is
+    2 x (taker fee + slippage) as a fraction, from the agent config."""
     decisions = list(journal.read("decisions"))
     # De-duplicate: a restarted agent re-journals the candles it was handed.
     candles = list({c["ts_open"]: c for c in journal.read("candles")}.values())
     fills = list(journal.read("fills"))
     trades = list(journal.read("trades"))
+    shadows = list(journal.read("shadows"))
+    g = infer_granularity(candles)
+    for r in (*decisions, *shadows):
+        r["t0"] = anchor_ts(r, g)
 
     per_setup: Dict[str, dict] = defaultdict(lambda: {"bs": [], "outcomes": [], "probs": []})
     pairs: List[Tuple[float, int]] = []
@@ -202,7 +357,7 @@ def run_review(journal: Journal, min_resolved_for_calibration: int = 200) -> Rev
     resolved = ambiguous = unresolved = 0
 
     for d in decisions:
-        y = label_decision(d["t"], d["price"], d["sig1"], d["horizon"], d["barrier_k"], candles)
+        y = label_decision(d["t0"], d["price"], d["sig1"], d["horizon"], d["barrier_k"], candles)
         if y is None:
             unresolved += 1
             continue
@@ -253,7 +408,11 @@ def run_review(journal: Journal, min_resolved_for_calibration: int = 200) -> Rev
                    "mean_ret": f"{sum(rets) / len(rets):+.4%}" if rets else "n/a",
                    "mean_entry_p": f"{sum(entry_p) / len(entry_p):.3f}" if entry_p else "n/a"},
         "blocked": blocked_out,
-        "model_comparison": compare_models(decisions, list(journal.read("shadows")), candles),
+        "model_comparison": compare_models(decisions, shadows, candles),
+        "what_if": _what_if_all(decisions, shadows, candles, allowed or {},
+                                round_trip_cost, min_quality),
+        "what_if_settings": {"round_trip_cost": round_trip_cost, "current_threshold": current_threshold,
+                             "min_quality": min_quality},
         "model_cost_usd": sum((r.get("decider_cost_usd") or 0) for r in journal.read("steps"))
         + sum((e.get("cost_usd") or 0) for e in journal.read("escalations")),
     }

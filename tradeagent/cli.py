@@ -263,8 +263,15 @@ def cmd_ui(args) -> int:
 
 
 def cmd_review(args) -> int:
+    from .review import what_if_markdown
+
     run_dir = Path(args.run_dir)
-    result = run_review(Journal(run_dir / "journal"), args.min_resolved)
+    cfg = AgentConfig.load(args.config)
+    allowed = {s.name: [d.value for d in s.allowed_directions] for s in load_setups(args.setups)}
+    rt_cost = 2 * (cfg.costs.taker_fee_bps + cfg.costs.slippage_bps) / 1e4
+    result = run_review(Journal(run_dir / "journal"), args.min_resolved, allowed, rt_cost,
+                        cfg.gate.min_direction_prob, cfg.gate.min_setup_quality)
+    print("\n".join(what_if_markdown(result.metrics["what_if"], result.metrics["what_if_settings"])))
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     md, prop = write_review(result, run_dir / "review", stamp)
     print(f"wrote {md}\nwrote {prop}")
@@ -368,6 +375,8 @@ def main(argv=None) -> int:
     rv = sub.add_parser("review")
     rv.add_argument("--run-dir", required=True)
     rv.add_argument("--min-resolved", type=int, default=200)
+    rv.add_argument("--config", default=str(ROOT / "config" / "agent.json"))
+    rv.add_argument("--setups", default=str(ROOT / "config" / "setups.json"))
     rv.set_defaults(fn=cmd_review)
 
     ap = sub.add_parser("approve")

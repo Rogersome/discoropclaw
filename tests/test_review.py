@@ -1,4 +1,5 @@
 import json
+import math
 
 import pytest
 
@@ -63,3 +64,64 @@ def test_review_on_replay_journal(tmp_path):
     md, prop = write_review(result, tmp_path / "review", "test")
     assert "Nightly review" in md.read_text()
     assert "calibrator_knots" in json.loads(prop.read_text())
+
+
+# ---- live timing and what-if
+from tradeagent.journal import Journal  # noqa: E402
+from tradeagent.review import anchor_ts, simulate_trade, what_if  # noqa: E402
+
+
+def test_live_decisions_are_labelled_from_the_next_candle():
+    # decided 2 s after the close at 900; the very next candle (opening at 900) hits the upper barrier
+    bars = [c(0, 100, 100.1, 99.9, 100)] + [c(900, 100, 103, 99.9, 102.5)] + \
+           [c(900 * i, 100, 100.1, 99.9, 100) for i in range(2, 8)]
+    rec = {"t": 902, "price": 100.0, "sig1": 0.01, "horizon": 4, "barrier_k": 1.0}
+    assert anchor_ts(rec, 900) == 900
+    assert label_decision(anchor_ts(rec, 900), 100.0, 0.01, 4, 1.0, bars) == "long"
+    assert anchor_ts({**rec, "candle_close": 900}, 60) == 900
+
+
+def test_simulate_trade_rules():
+    up = [c(0, 100, 102.5, 99.9, 102)] + [c(60 * i, 100, 100.1, 99.9, 100) for i in range(1, 4)]
+    assert simulate_trade("long", 0, 100.0, 0.01, 4, 1.0, up)[1] == pytest.approx(math.exp(0.02) - 1)
+    assert simulate_trade("short", 0, 100.0, 0.01, 4, 1.0, up)[1] == pytest.approx(-(math.exp(0.02) - 1))
+    gap = [c(0, 95, 96, 94, 95)] + up[1:]  # opens through the long stop: filled at the open
+    assert simulate_trade("long", 0, 100.0, 0.01, 4, 1.0, gap)[1] == pytest.approx(-0.05)
+    flat = [c(60 * i, 100, 100.1, 99.9, 100.5) for i in range(4)]
+    assert simulate_trade("long", 0, 100.0, 0.01, 4, 1.0, flat)[1] == pytest.approx(0.005)
+    assert simulate_trade("long", 0, 100.0, 0.01, 4, 1.0, flat[:2]) is None
+
+
+def test_what_if_respects_threshold_direction_and_one_trade_at_a_time():
+    bars = [c(60 * i, 100, 100.1, 99.9, 100) for i in range(40)]
+    bars[1] = c(60, 100, 103, 99.9, 102)  # the upper barrier is hit in the second candle
+    def rec(t, pl, ps, q=2):
+        return {"t": t, "setup": "s", "price": 100.0, "sig1": 0.01, "horizon": 4, "barrier_k": 1.0,
+                "raw_direction_probs": {"long": pl, "short": ps, "neutral": 1 - pl - ps},
+                "decision": {"setup_quality": q}}
+    recs = [rec(0, 0.7, 0.2), rec(60, 0.7, 0.2), rec(120, 0.55, 0.3, q=1), rec(600, 0.3, 0.65)]
+    out = what_if(recs, bars, {"s": ["long"]}, round_trip_cost=0.01)["s"]["rows"]
+    by = {r["threshold"]: r for r in out}
+    # > 60%: trade at t=0 wins; t=60 skipped (still open); t=600 is short-only -> not allowed
+    assert by[0.6]["any"]["trades"] == 1
+    assert by[0.6]["any"]["mean"] == pytest.approx(math.exp(0.02) - 1 - 0.01)
+    # > 50%: also takes t=120 (after the first trade closed at the 60 s candle)
+    assert by[0.5]["any"]["trades"] == 2 and by[0.5]["quality"]["trades"] == 1
+    # always: trades every free chance in the allowed direction
+    assert by[0.0]["any"]["trades"] >= 3
+
+
+def test_review_reports_what_if(tmp_path):
+    from tradeagent.decider import HeuristicDecider
+    from tradeagent.review import run_review, what_if_markdown
+
+    candles = synthetic_candles(900, seed=2, granularity_s=60)
+    agent = make_agent(tmp_path, HeuristicDecider(), setups=[make_setup("s1", dirs=("long",), k=0.75)])
+    agent.journal = Journal(tmp_path / "j")
+    run(agent, candles)
+    res = run_review(agent.journal, allowed={"s1": ["long"]}, round_trip_cost=0.0084)
+    wi = res.metrics["what_if"]["heuristic"]["s1"]
+    assert [r["threshold"] for r in wi["rows"]][0] == 0.0 and wi["rows"][0]["any"]["trades"] > 20
+    assert wi["target_net"] == pytest.approx(math.exp(wi["median_bracket"]) - 1 - 0.0084)
+    md = "\n".join(what_if_markdown(res.metrics["what_if"], res.metrics["what_if_settings"]))
+    assert "(current)" in md and "always" in md
