@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import os
+import threading
 import time
 import warnings
 from collections import defaultdict
@@ -41,6 +42,48 @@ SPLIT_RATIOS = (2, 3, 4, 5, 8, 10, 15, 20, 25, 30, 40, 50)
 
 class BudgetExceeded(RuntimeError):
     pass
+
+
+class _KeepAlive:
+    """Stands in for the `requests` module inside the Databento SDK, which opens a new HTTPS
+    connection for every call. Reusing one connection per thread saves the TLS handshake on each
+    request: a few hundred milliseconds per call far from Databento's US servers, and a backtest
+    makes thousands of small calls. Anything other than get/post goes to `requests` itself."""
+
+    def __init__(self, requests_module):
+        self._requests = requests_module
+        self._local = threading.local()
+
+    def _session(self):
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = self._local.session = self._requests.Session()
+        return s
+
+    def get(self, *args, **kwargs):
+        return self._session().get(*args, **kwargs)
+
+    def post(self, *args, **kwargs):
+        return self._session().post(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._requests, name)
+
+
+def enable_keep_alive() -> bool:
+    """Make the Databento SDK reuse HTTPS connections. Returns False if its layout is not the one
+    this was written against (then nothing changes)."""
+    try:
+        from databento.common import http
+    except ImportError:
+        return False
+    current = getattr(http, "requests", None)
+    if isinstance(current, _KeepAlive):
+        return True
+    if current is None or not all(hasattr(current, n) for n in ("get", "post", "Session")):
+        return False
+    http.requests = _KeepAlive(current)
+    return True
 
 
 def _epoch_s(index) -> List[int]:
@@ -119,9 +162,11 @@ def detect_splits(daily: Sequence[DailyBar]) -> List[str]:
 
 
 class DatabentoHistory:
-    """HistoryProvider backed by Databento. Needs DATABENTO_API_KEY (or a `client`)."""
+    """HistoryProvider backed by Databento. Needs DATABENTO_API_KEY (or a `client`).
+    Safe to call from two threads (the backtest downloads the next day while simulating)."""
 
     point_in_time_universe = True
+    thread_safe = True
 
     def __init__(self, cache_dir: str | Path = "cache/databento", bar_minutes: int = 5, max_cost: float = 20.0,
                  daily_dataset: str = "EQUS.SUMMARY", intraday_dataset: str = "EQUS.MINI", reference_symbol: str = "SPY",
@@ -133,6 +178,7 @@ class DatabentoHistory:
                 raise ValueError("set DATABENTO_API_KEY (from your Databento account's API keys page)")
             import databento as db
 
+            enable_keep_alive()
             client = db.Historical(key)
             try:
                 reference_client = db.Reference(key)
@@ -150,6 +196,10 @@ class DatabentoHistory:
         self._daily_window = None
         self._sessions: Dict[str, Session] = {}
         self._ranges: Dict[tuple, Optional[int]] = {}
+        self._lock = threading.Lock()  # spending, counters and notes
+        # Days Databento marks as degraded come from get_dataset_condition into the notes; the
+        # SDK's per-request warning about them would only repeat it on screen.
+        warnings.filterwarnings("ignore", message=r".*reduced quality.*")
         self._directory = symbol_directory  # Nasdaq symbol directory (ETF flags, names); loaded when needed
 
     def directory(self) -> dict:
@@ -196,23 +246,18 @@ class DatabentoHistory:
                 raw.unlink()
         if store is None:
             cost = self.cost_of(**params)
-            if self.estimated_cost + cost > self.max_cost:
-                raise BudgetExceeded(
-                    f"next download ({kind}, about ${cost:.2f}) would take the estimated spend to "
-                    f"${self.estimated_cost + cost:.2f}, above the ${self.max_cost:.2f} limit. Raise --max-cost to "
-                    f"continue (cached data is kept, so nothing already downloaded is paid for twice).")
-            self.estimated_cost += cost
-            self.calls += 1
-            self.log(f"  downloading {params['dataset']} {params['schema']} ({kind}): about ${cost:.2f}, "
-                     f"${self.estimated_cost:.2f} of ${self.max_cost:.2f} so far")
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                store = self.client.timeseries.get_range(**params)
-            for w in caught:  # e.g. days Databento marks as degraded: worth a line in the report
-                msg = "Databento: " + str(w.message).split(" See:")[0]
-                if msg not in self.notes:
-                    self.notes.append(msg)
-                    self.log("  " + msg)
+            with self._lock:  # check and reserve together: two threads must not both pass the check
+                if self.estimated_cost + cost > self.max_cost:
+                    raise BudgetExceeded(
+                        f"next download ({kind}, about ${cost:.2f}) would take the estimated spend to "
+                        f"${self.estimated_cost + cost:.2f}, above the ${self.max_cost:.2f} limit. Raise --max-cost "
+                        f"to continue (cached data is kept, so nothing already downloaded is paid for twice).")
+                self.estimated_cost += cost
+                self.calls += 1
+                if cost >= 0.005:  # the many tiny quote downloads would drown the progress lines
+                    self.log(f"  downloading {params['dataset']} {params['schema']} ({kind}): about ${cost:.2f}, "
+                             f"${self.estimated_cost:.2f} of ${self.max_cost:.2f} so far")
+            store = self.client.timeseries.get_range(**params)
             if keep and hasattr(store, "to_file"):
                 raw.parent.mkdir(parents=True, exist_ok=True)
                 part = raw.with_suffix(".part")
@@ -317,10 +362,29 @@ class DatabentoHistory:
             raise RuntimeError(f"no daily bars for {self.reference_symbol} in {self.daily_dataset} from {start} to {end} "
                                f"({len(daily)} symbols received{': ' + sample if sample else ''})")
         dates = [b.date for b in ref]
+        self._note_conditions(dates)
         closes = self._early_closes(dates)
         out = [Session(d, "09:30", closes.get(d, "16:00")) for d in dates]
         self._sessions = {x.date: x for x in out}
         return out
+
+    def _note_conditions(self, dates: List[str]) -> None:
+        """Sessions Databento marks as degraded, pending or missing (metadata, not billed)."""
+        if not dates or getattr(self, "_conditions_window", None) == (dates[0], dates[-1]):
+            return
+        self._conditions_window = (dates[0], dates[-1])
+        wanted = set(dates)
+        for ds in dict.fromkeys((self.daily_dataset, self.intraday_dataset)):
+            try:
+                rows = self.client.metadata.get_dataset_condition(ds, start_date=dates[0], end_date=dates[-1])
+            except Exception as e:
+                self.notes.append(f"{ds}: data quality by date unavailable ({type(e).__name__})")
+                continue
+            bad = [f"{r.get('date')} ({r.get('condition')})" for r in rows
+                   if str(r.get("date"))[:10] in wanted and r.get("condition") not in (None, "available")]
+            if bad:
+                self.notes.append(f"{ds}: Databento marks {len(bad)} session(s) as not fully available: "
+                                  + ", ".join(bad[:12]) + (", ..." if len(bad) > 12 else ""))
 
     def _early_closes(self, dates: List[str]) -> Dict[str, str]:
         """Half days (13:00 close) from the reference symbol's hourly bars: almost no volume

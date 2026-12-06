@@ -19,6 +19,7 @@ import datetime as dt
 import json
 import re
 import subprocess
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,7 +55,10 @@ class BacktestSettings:
     news: bool = False
     refresh_min: Optional[int] = None  # override the scanner's refresh interval (speed)
     history_sessions: int = 10  # days of 15-minute candles given to the trading agent
-    estimate_only: bool = False  # price the intraday downloads (where the source supports it) and stop
+    estimate_only: bool = False
+    # Download the next day's bars while this one is simulated. None: when the data source says it
+    # is safe to call from two threads. Changes only the speed, never the results.
+    prefetch: Optional[bool] = None  # price the intraday downloads (where the source supports it) and stop
 
     def __post_init__(self):
         if self.days < 1 or self.slippage_pct < 0 or self.fee_bps < 0 or self.cash <= 0:
@@ -265,14 +269,23 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
     if bs.news:
         news_all = provider.news(union, ny_ts(test_dates[0], "00:00") - 2 * 86400, ny_ts(test_dates[-1], "16:00"))
 
-    for d in sorted(need):
-        dd = provider.day_data(sorted(need[d]), d)
+    prefetch = bs.prefetch if bs.prefetch is not None else bool(getattr(provider, "thread_safe", False))
+    day_list = sorted(need)
+    load = (lambda d: _Background(provider.day_data, sorted(need[d]), d)) if prefetch else None
+    pending = load(day_list[0]) if prefetch and day_list else None
+    for k, d in enumerate(day_list):
+        if prefetch:
+            dd = pending.result()
+            pending = load(day_list[k + 1]) if k + 1 < len(day_list) else None
+        else:
+            dd = provider.day_data(sorted(need[d]), d)
         for sym, x in dd.items():
             profiles[sym][d] = x.profile
             c15[sym][d] = x.candles15
         if d not in test_dates:
             continue
-        log(f"  {d}: {len(cand[d])} candidates")
+        spent = getattr(provider, "estimated_cost", None)
+        log(f"  {d}: {len(cand[d])} candidates" + (f" (${spent:.2f} spent so far)" if spent is not None else ""))
         _simulate_day(d, sess[d], dates, dd, cand[d], amap, index, splits, profiles, c15, news_all, provider,
                       cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
                       diagnostics, stats, scans_path, version)
@@ -281,7 +294,8 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
     trades = {arm: _collect_trades(agents[arm], bs.fee_bps) for arm in ARMS}
     report = {
         "period": [test_dates[0], test_dates[-1]], "sessions": len(test_dates),
-        "settings": dataclasses.asdict(bs), "scanner_config_fingerprint": scfg.fingerprint(), "code_version": version,
+        "settings": {k: v for k, v in dataclasses.asdict(bs).items() if k != "prefetch"},
+        "scanner_config_fingerprint": scfg.fingerprint(), "code_version": version,
         "arms": {arm: {**arm_metrics(trades[arm], equity_by_day[arm], bs.cash, names_per_day[arm], bs.fee_bps),
                        "kill_switch_tripped": accounts[arm].risk.kill_latched} for arm in ARMS},
         "selection": _selection_summary(diagnostics),
@@ -303,6 +317,28 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
     return report
 
 
+class _Background:
+    """One call run in a daemon thread, so Ctrl+C is not held up by a download in flight."""
+
+    def __init__(self, fn, *args):
+        self._out, self._err = None, None
+        self._thread = threading.Thread(target=self._run, args=(fn, args), daemon=True)
+        self._thread.start()
+
+    def _run(self, fn, args):
+        try:
+            self._out = fn(*args)
+        except BaseException as e:  # handed to the caller by result()
+            self._err = e
+
+    def result(self):
+        while self._thread.is_alive():
+            self._thread.join(0.5)  # short waits: Ctrl+C still works on Windows
+        if self._err is not None:
+            raise self._err
+        return self._out
+
+
 def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, profiles, c15, news_all, provider,
                   cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
                   diagnostics, stats, scans_path, version):
@@ -317,20 +353,27 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             stats["symbol_days"] += 1
             stats["premarket_symbol_days"] += int(bool(x.profile) and x.profile[pre_slots - 1] > 0)
 
+    cur: Dict[str, TickerData] = {}  # each symbol's data for the day; replaced only when it gets a quote
+
     def td_for(sym: str) -> TickerData:
-        x = dd.get(sym)
-        return TickerData(
-            asset=amap[sym], daily=regular_close_daily(index[sym].before(D, 60), c15.get(sym, {})) if sym in index else (),
-            bars=x.bars if x else (), quotes=(quotes[sym],) if sym in quotes else (),
-            news=tuple((news_all or {}).get(sym, ())), split_dates=tuple(splits.get(sym, ())),
-            has_news_source=news_all is not None,
-            profiles=tuple((d, profiles[sym][d]) for d in hist_dates if d in profiles.get(sym, {})))
+        td = cur.get(sym)
+        if td is None:
+            x = dd.get(sym)
+            td = cur[sym] = TickerData(
+                asset=amap[sym],
+                daily=regular_close_daily(index[sym].before(D, 60), c15.get(sym, {})) if sym in index else (),
+                bars=x.bars if x else (), quotes=(quotes[sym],) if sym in quotes else (),
+                news=tuple((news_all or {}).get(sym, ())), split_dates=tuple(splits.get(sym, ())),
+                has_news_source=news_all is not None,
+                profiles=tuple((d, profiles[sym][d]) for d in hist_dates if d in profiles.get(sym, {})))
+        return td
 
     def scan(as_of: int, phase: str, open_pos):
         """Rank with spreads unknown, fetch quotes for the top names that have none yet, then rank
         again with the spread filter enforced (names never checked fail it as 'spread unknown')."""
+        memo: dict = {}  # the second pass reuses the work for every symbol that got no new quote
         uni = {s: td_for(s) for s in syms}
-        first = run_scan(as_of, uni, cfg_pass, open_pos, phase)
+        first = run_scan(as_of, uni, cfg_pass, open_pos, phase, memo=memo)
         top = first.candidates[:bs.spread_check_top] if phase == "premarket" else first.candidates[:cfg_pass.top_n]
         missing = [c["symbol"] for c in top if c["symbol"] not in quotes]
         if missing and hasattr(provider, "quotes_before"):
@@ -341,9 +384,11 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             q = got.get(s)
             quotes[s] = q if q is not None else Quote(first.cutoff - 1, 0.0, 0.0)  # "checked, no quote"
             stats["quotes_fetched"] += 1
+            if s in cur:
+                cur[s] = dataclasses.replace(cur[s], quotes=(quotes[s],))
         if missing:
             uni = {s: td_for(s) for s in syms}
-        res = run_scan(as_of, uni, cfg_fail, open_pos, phase)
+        res = run_scan(as_of, uni, cfg_fail, open_pos, phase, memo=memo)
         stats["scans"] += 1
         rec = scan_record(res, version, cfg_pass.log_exclusions == "all")
         rec["backtest_note"] = ("spread checked only for top-ranked names (others excluded as 'spread unknown'); "

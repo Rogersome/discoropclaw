@@ -75,3 +75,37 @@ def test_previous_close_is_the_regular_session_close():
     c15 = {"2026-12-04": (Candle(0, 900, 10, 10, 10, 10.5, 1),)}
     out = regular_close_daily(daily, c15)
     assert [b.close for b in out] == [10.8, 10.5]
+
+
+def test_speedups_change_nothing(tmp_path):
+    """Downloading the next day in the background and reusing scan work between the two spread
+    passes must give byte-identical scans, trades and report."""
+    import dataclasses
+
+    from tradeagent.scanner import run_scan
+
+    outs = []
+    for name, prefetch in (("serial", False), ("prefetch", True)):
+        p = SyntheticHistory(n_sessions=26, n_stocks=30)  # fresh: its call counter is in the report
+        end = p.dates[-1]
+        bs = BacktestSettings(days=3, end=end, prefetch=prefetch)
+        run_backtest(p, SCFG, ACFG, TEMPLATES, bs, tmp_path / name, log=lambda *_: None)
+        outs.append([(tmp_path / name / f).read_text() for f in ("scans.jsonl", "report.json", "trades.csv")])
+    assert outs[0] == outs[1]
+
+    # run_scan with a memo gives the same result as without, also after one symbol gets a quote
+    from tradeagent.scanner import Quote, TickerData
+    day = p.dates[-1]
+    dd = p.day_data([a.symbol for a in p.assets_list], day)
+    uni = {s: TickerData(asset=a, daily=tuple(b for b in p._daily[s] if b.date < day), bars=dd[s].bars)
+           for s, a in ((a.symbol, a) for a in p.assets_list) if s in dd}
+    t = ny_ts(day, "11:00")
+    cfg_pass = dataclasses.replace(SCFG, spread_missing="pass")
+    cfg_fail = dataclasses.replace(SCFG, spread_missing="fail")
+    memo: dict = {}
+    first = run_scan(t, uni, cfg_pass, (), "intraday", memo=memo)
+    assert first == run_scan(t, uni, cfg_pass, (), "intraday")
+    top = first.candidates[0]["symbol"]
+    uni2 = dict(uni)
+    uni2[top] = dataclasses.replace(uni[top], quotes=(Quote(t - 16 * 60, 9.99, 10.01),))
+    assert run_scan(t, uni2, cfg_fail, (), "intraday", memo=memo) == run_scan(t, uni2, cfg_fail, (), "intraday")

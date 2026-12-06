@@ -94,7 +94,11 @@ class FakeClient:
         self.symbology = NS(resolve=self._resolve)
         self.names = {1000: "SPY", 1001: "AAA", 1002: "OLD"}  # instrument ids of the daily fixture
         self.available_end = "2026-12-05T00:00:00+00:00"  # like EQUS.SUMMARY on a weekend: through Friday
+        self.conditions = [{"date": "2026-12-02", "condition": "degraded", "last_modified_date": "2026-12-03"},
+                           {"date": "2026-11-29", "condition": "missing", "last_modified_date": None},  # a Sunday
+                           {"date": "2026-12-03", "condition": "available", "last_modified_date": "2026-12-04"}]
         self.metadata = NS(get_cost=self._get_cost, get_dataset_range=self._range,
+                           get_dataset_condition=lambda ds, start_date=None, end_date=None: self.conditions,
                            list_schemas=lambda ds: ["ohlcv-1d", "ohlcv-1m", "ohlcv-1h", "bbo-1m", "definition"])
 
     def _range(self, dataset):
@@ -121,6 +125,8 @@ class FakeClient:
             raise RuntimeError("422 data_end_after_available_end")  # what Databento does
         if p["schema"] == "definition":
             return NS(to_df=lambda: self.definitions)
+        if p["schema"] == "bbo-1m" and "AAA" not in p["symbols"]:
+            return store(dbn.Schema.BBO_1M, bbo([]), p["symbols"])  # nothing quoted
         if p["schema"] == "ohlcv-1d":
             import warnings
             from databento.common.error import BentoWarning
@@ -258,7 +264,7 @@ def test_all_symbols_response_is_named_by_symbology(tmp_path):
     by_id = next(x for x in c.resolve_calls if x["stype_in"] == "instrument_id")
     assert sorted(by_id["symbols"]) == ["1000", "1001", "1002"]
     assert (by_id["start_date"], by_id["end_date"]) == ("2026-11-30", "2026-12-05")
-    assert any("2026-12-02 (degraded)" in n for n in p.notes)  # the SDK warning lands in the report notes
+    assert any("marks 1 session(s) as not fully available: 2026-12-02 (degraded)" in n for n in p.notes)
 
 
 def test_paid_download_is_kept_when_naming_fails(tmp_path):
@@ -272,3 +278,74 @@ def test_paid_download_is_kept_when_naming_fails(tmp_path):
     assert [x.date for x in p2.sessions("2026-11-30", "2026-12-04")] == DATES
     assert not any(x["schema"] == "ohlcv-1d" for x in c2.calls) and p2.estimated_cost < 1  # not bought twice
     assert not list((tmp_path / "cache" / "daily").glob("*.dbn"))  # converted, then removed
+
+
+def test_two_threads_never_overspend(tmp_path):
+    """The backtest downloads the next day in a background thread while quotes are fetched in the
+    main one: the budget check and the spend must not race."""
+    import threading
+
+    c = FakeClient(cost=1.0)
+    p = provider(tmp_path, client=c, max_cost=5.0)
+    p.sessions("2026-11-30", "2026-12-04")  # daily + hourly + nothing else: $2
+    errors = []
+
+    def worker(i):
+        try:
+            p._fetch("test", dict(dataset="EQUS.MINI", schema="bbo-1m", symbols=[f"S{i}"], stype_in="raw_symbol",
+                                  start="2026-12-04T14:00:00Z", end="2026-12-04T14:30:00Z"), lambda df: [], keep=False)
+        except BudgetExceeded as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert p.estimated_cost == 5.0 and len(errors) == 5  # exactly three more fitted under $5
+
+
+def test_keep_alive_reuses_one_connection():
+    """The SDK's own HTTP calls, through a local server: with keep-alive, one connection."""
+    import http.server
+    import threading
+
+    from tradeagent.databento_source import _KeepAlive, enable_keep_alive
+
+    ports = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.do_GET()
+
+        def do_GET(self):
+            ports.append(self.client_address[1])
+            body = b"0.25"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    from databento.common import http as bento_http
+
+    original = bento_http.requests
+    try:
+        assert enable_keep_alive() and isinstance(bento_http.requests, _KeepAlive)
+        assert enable_keep_alive()  # idempotent
+        client = db.Historical("db-" + "x" * 29)
+        client.metadata._base_url = f"http://127.0.0.1:{srv.server_address[1]}/v0/metadata"
+        costs = [client.metadata.get_cost(dataset="EQUS.MINI", symbols=["AAA"], schema="bbo-1m",
+                                          start="2026-12-04", end="2026-12-05") for _ in range(3)]
+        assert costs == [0.25] * 3 and len(ports) == 3 and len(set(ports)) == 1  # one TCP connection
+    finally:
+        bento_http.requests = original
+        srv.shutdown()

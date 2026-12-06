@@ -16,6 +16,7 @@ filter. Days around a split are excluded from gap and ATR instead.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import re
 from dataclasses import asdict, dataclass, field
@@ -287,6 +288,13 @@ def type_source(asset: AssetInfo) -> str:
 
 
 def classify_asset(asset: AssetInfo, cfg: ScannerConfig) -> Dict[str, bool]:
+    return dict(_classify(asset, tuple(cfg.etf_name_patterns), tuple(cfg.leveraged_name_patterns),
+                          tuple(cfg.common_name_patterns), tuple(cfg.non_common_name_patterns)))
+
+
+@lru_cache(maxsize=1 << 16)  # an asset's type does not change between scans
+def _classify(asset: AssetInfo, etf_patterns: Tuple[str, ...], leveraged_patterns: Tuple[str, ...],
+              common_patterns: Tuple[str, ...], non_common_patterns: Tuple[str, ...]) -> Tuple[Tuple[str, bool], ...]:
     """ETF / leveraged ETF / OTC / common stock. With a CFI code (ISO 10962) funds are exact:
     C* = collective investment vehicles (ETFs, funds), D* = debt (ETNs); E S/D = shares and
     depositary receipts. With an exchange listing's ETF flag (Nasdaq symbol directory) funds are
@@ -298,13 +306,12 @@ def classify_asset(asset: AssetInfo, cfg: ScannerConfig) -> Dict[str, bool]:
         common = cfi[:2] in ("ES", "ED")
     elif asset.fund is not None:
         is_fund = asset.fund or bool(re.search(r"\bETNs?\b|Exchange[- ]Traded Notes?", asset.name, re.IGNORECASE))
-        common = _matches(cfg.common_name_patterns, asset.name) or not _matches(cfg.non_common_name_patterns,
-                                                                                asset.name)
+        common = _matches(common_patterns, asset.name) or not _matches(non_common_patterns, asset.name)
     else:
-        is_fund = _matches(cfg.etf_name_patterns, asset.name)
+        is_fund = _matches(etf_patterns, asset.name)
         common = True  # unknown: do not exclude
-    return {"etf": is_fund, "leveraged_etf": is_fund and _matches(cfg.leveraged_name_patterns, asset.name),
-            "otc": asset.exchange.upper() == "OTC", "common": common or is_fund}
+    return (("etf", is_fund), ("leveraged_etf", is_fund and _matches(leveraged_patterns, asset.name)),
+            ("otc", asset.exchange.upper() == "OTC"), ("common", common or is_fund))
 
 
 def filter_symbol_lists(asset: AssetInfo, cfg: ScannerConfig) -> FilterResult:
@@ -387,6 +394,23 @@ def filter_halted(td: TickerData, cutoff: int, scan_date: str, cfg: ScannerConfi
 
 def stage1(td: TickerData, scan_date: str, cutoff: int, cfg: ScannerConfig) -> Tuple[bool, List[FilterResult], dict]:
     """All Stage 1 filters, cheapest first. Stops at the first failure."""
+    ok, results, values = _stage1_before_spread(td, scan_date, cutoff, cfg)
+    return _with_spread(td, cfg, results, values) if ok else (ok, results, values)
+
+
+def _with_spread(td: TickerData, cfg: ScannerConfig, results: List[FilterResult],
+                 values: dict) -> Tuple[bool, List[FilterResult], dict]:
+    """The last Stage 1 filter. Kept apart because it is the only one that depends on quotes and
+    on what to do without one, so a second pass with new quotes can reuse everything else."""
+    r = filter_spread(spread_pct(td.quotes), cfg)
+    values = dict(values)
+    if r.value is not None:
+        values[r.name] = r.value
+    return r.passed, results + [r], values
+
+
+def _stage1_before_spread(td: TickerData, scan_date: str, cutoff: int,
+                          cfg: ScannerConfig) -> Tuple[bool, List[FilterResult], dict]:
     price_now = last_price(td, scan_date)
     pc = prev_close(td)
     ref_price = price_now if price_now is not None else pc
@@ -399,7 +423,6 @@ def stage1(td: TickerData, scan_date: str, cutoff: int, cfg: ScannerConfig) -> T
         lambda: filter_dollar_volume(avg_dollar_volume(td.daily, cfg.adv_days), cfg),
         lambda: filter_atr(atr_pct(td.daily, cfg.atr_days, td.split_dates), cfg),
         lambda: filter_halted(td, cutoff, scan_date, cfg),
-        lambda: filter_spread(spread_pct(td.quotes), cfg),
     ]
     results = []
     for check in checks:
@@ -499,13 +522,26 @@ class ScanResult:
         return [w["symbol"] for w in self.watchlist]
 
 
+def _sig_without_spread(cfg: ScannerConfig) -> str:
+    d = cfg.to_dict()
+    d.pop("spread_missing", None)
+    d.pop("max_spread_pct", None)
+    return json.dumps(d, sort_keys=True, default=str)
+
+
 def phase_at(as_of: int) -> str:
     return "premarket" if ny_minute(as_of) < OPEN_MIN else "intraday"
 
 
 def run_scan(as_of: int, universe: Mapping[str, TickerData], cfg: ScannerConfig,
-             open_positions: Iterable[str] = (), phase: Optional[str] = None) -> ScanResult:
-    """Rank the universe at `as_of` using only data stamped before `as_of - data_lag_min`."""
+             open_positions: Iterable[str] = (), phase: Optional[str] = None,
+             memo: Optional[dict] = None) -> ScanResult:
+    """Rank the universe at `as_of` using only data stamped before `as_of - data_lag_min`.
+
+    `memo` (optional, an empty dict the caller keeps between calls) lets a second scan reuse the
+    look-ahead cut, the Stage 1 filters before the spread check, and the features of every symbol
+    whose TickerData is the very same object, at the same cutoff, with a config that differs at
+    most in the spread settings. Results are identical with or without it."""
     phase = phase or phase_at(as_of)
     if phase not in ("premarket", "intraday"):
         raise ValueError("phase must be premarket or intraday")
@@ -513,9 +549,18 @@ def run_scan(as_of: int, universe: Mapping[str, TickerData], cfg: ScannerConfig,
     scan_date = ny_date(as_of)
     weights = cfg.premarket_weights if phase == "premarket" else cfg.intraday_weights
     survivors, excluded, counts, values_by = {}, {}, {}, {}
+    sig = (cutoff, scan_date, phase, _sig_without_spread(cfg)) if memo is not None else None
     for sym in sorted(universe):
-        td = truncate(universe[sym], cutoff, scan_date)
-        ok, results, values = stage1(td, scan_date, cutoff, cfg)
+        src = universe[sym]
+        m = memo.get(sym) if memo is not None else None
+        if m is None or m[0] is not src or m[1] != sig:
+            td = truncate(src, cutoff, scan_date)
+            m = [src, sig, td, _stage1_before_spread(td, scan_date, cutoff, cfg), None]
+            if memo is not None:
+                memo[sym] = m
+        td, (ok, results, values) = m[2], m[3]
+        if ok:
+            ok, results, values = _with_spread(td, cfg, results, values)
         if ok:
             survivors[sym] = td
             values_by[sym] = values
@@ -525,7 +570,13 @@ def run_scan(as_of: int, universe: Mapping[str, TickerData], cfg: ScannerConfig,
             counts[last.name] = counts.get(last.name, 0) + 1
     feats, details = {}, {}
     for sym, td in survivors.items():
-        feats[sym], details[sym] = features(td, scan_date, cutoff, phase, cfg)
+        m = memo.get(sym) if memo is not None else None
+        if m is None:
+            feats[sym], details[sym] = features(td, scan_date, cutoff, phase, cfg)
+            continue
+        if m[4] is None:
+            m[4] = features(td, scan_date, cutoff, phase, cfg)
+        feats[sym], details[sym] = dict(m[4][0]), dict(m[4][1])
     scores = score_candidates(feats, weights)
     ranked = sorted(scores, key=lambda s: (-scores[s]["score"], s))
     candidates = [{"symbol": s, "rank": i + 1, "score": scores[s]["score"], "pct": scores[s]["pct"],
