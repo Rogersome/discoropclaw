@@ -211,7 +211,7 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
         if r.passed:
             stage0.append(a.symbol)
         else:
-            excluded[re.sub(r" \((?!by )[^)]*\)$", "", r.reason)] += 1  # keep "(by listing)", drop names
+            excluded[r.reason if "(by " in r.reason else r.reason.split(" (")[0]] += 1  # group: drop names, CFI codes
     log(f"Universe: {len(assets)} assets ({sum(a.status == 'inactive' for a in assets)} inactive); "
         f"{len(stage0)} left after asset-type filters")
     if excluded:
