@@ -81,7 +81,7 @@ class AgentConfig:
     def load(cls, path: str | Path | None) -> "AgentConfig":
         if path is None or not Path(path).exists():
             return cls()
-        raw = json.loads(Path(path).read_text())
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.from_dict(raw)
 
     @classmethod

@@ -76,7 +76,7 @@ class CoinbaseFeed:
 def read_candles_csv(path: str | Path, granularity_s: int = 60) -> List[Candle]:
     """CSV with header: ts_open,open,high,low,close,volume (unix seconds)."""
     out = []
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         for row in csv.DictReader(f):
             t = int(float(row["ts_open"]))
             out.append(Candle(t, t + granularity_s, float(row["open"]), float(row["high"]),
@@ -85,7 +85,7 @@ def read_candles_csv(path: str | Path, granularity_s: int = 60) -> List[Candle]:
 
 
 def write_candles_csv(path: str | Path, candles: Iterable[Candle]) -> None:
-    with open(path, "w", newline="") as f:
+    with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["ts_open", "open", "high", "low", "close", "volume"])
         for c in candles:

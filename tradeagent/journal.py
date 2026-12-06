@@ -28,7 +28,7 @@ class Journal:
             self.memory.setdefault(kind, []).append(json.loads(line))
             return
         self.directory.mkdir(parents=True, exist_ok=True)
-        with open(self.directory / f"{kind}.jsonl", "a") as f:
+        with open(self.directory / f"{kind}.jsonl", "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
     def read(self, kind: str) -> Iterator[dict]:
@@ -38,7 +38,7 @@ class Journal:
         path = self.directory / f"{kind}.jsonl"
         if not path.exists():
             return
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:

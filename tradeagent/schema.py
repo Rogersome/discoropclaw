@@ -117,7 +117,7 @@ class SetupSpec(BaseModel):
 
 
 def load_setups(path: str | Path) -> List[SetupSpec]:
-    raw = json.loads(Path(path).read_text())
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
     setups = [SetupSpec(**s) for s in raw["setups"]]
     names = [s.name for s in setups]
     if len(names) != len(set(names)):

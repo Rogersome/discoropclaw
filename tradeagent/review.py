@@ -225,6 +225,6 @@ def write_review(result: ReviewResult, out_dir: Path, stamp: str) -> Tuple[Path,
     out_dir.mkdir(parents=True, exist_ok=True)
     md = out_dir / f"review-{stamp}.md"
     prop = out_dir / f"proposal-{stamp}.json"
-    md.write_text(result.to_markdown())
-    prop.write_text(json.dumps(result.proposal, indent=2))
+    md.write_text(result.to_markdown(), encoding="utf-8")
+    prop.write_text(json.dumps(result.proposal, indent=2), encoding="utf-8")
     return md, prop

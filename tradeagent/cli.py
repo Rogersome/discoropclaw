@@ -34,7 +34,7 @@ CALIBRATION_FILE = ROOT / "config" / "calibration.json"
 
 def load_calibrator() -> Calibrator:
     if CALIBRATION_FILE.exists():
-        knots = json.loads(CALIBRATION_FILE.read_text())["knots"]
+        knots = json.loads(CALIBRATION_FILE.read_text(encoding="utf-8"))["knots"]
         return Calibrator(tuple(tuple(k) for k in knots))
     return Calibrator()
 
@@ -47,7 +47,7 @@ def load_risk(cfg: AgentConfig, run_dir: Path) -> RiskLayer:
     risk = RiskLayer(cfg.risk, run_dir)
     p = risk_state_path(run_dir)
     if p.exists():
-        s = json.loads(p.read_text())
+        s = json.loads(p.read_text(encoding="utf-8"))
         risk.peak_equity = s["peak_equity"]
         risk.day = s["day"]
         risk.day_start_equity = s["day_start_equity"]
@@ -61,7 +61,7 @@ def save_risk(risk: RiskLayer, run_dir: Path) -> None:
     risk_state_path(run_dir).write_text(json.dumps({
         "peak_equity": risk.peak_equity, "day": risk.day, "day_start_equity": risk.day_start_equity,
         "kill_latched": risk.kill_latched, "kill_reason": risk.kill_reason,
-    }, indent=2))
+    }, indent=2), encoding="utf-8")
 
 
 def build_agent(args, symbol: str) -> Agent:
@@ -143,7 +143,7 @@ def cmd_review(args) -> int:
 
 
 def cmd_approve(args) -> int:
-    proposal = json.loads(Path(args.proposal).read_text())
+    proposal = json.loads(Path(args.proposal).read_text(encoding="utf-8"))
     knots = proposal.get("calibrator_knots")
     if not knots:
         print("Proposal has no calibrator to install.", file=sys.stderr)
@@ -153,7 +153,7 @@ def cmd_approve(args) -> int:
     CALIBRATION_FILE.write_text(json.dumps({
         "knots": knots, "approved_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "note": args.note, "source": str(args.proposal),
-    }, indent=2))
+    }, indent=2), encoding="utf-8")
     print(f"Installed calibrator into {CALIBRATION_FILE}. Restart the agent to use it.")
     return 0
 
