@@ -215,7 +215,9 @@ class DatabentoHistory:
                     self.log("  " + msg)
             if keep and hasattr(store, "to_file"):
                 raw.parent.mkdir(parents=True, exist_ok=True)
-                store.to_file(raw)
+                part = raw.with_suffix(".part")
+                store.to_file(part)
+                part.replace(raw)  # whole or not at all: a run stopped mid-write leaves no broken file
         data = convert(self._frame(store, params))
         if keep:
             self._save(path, data)
