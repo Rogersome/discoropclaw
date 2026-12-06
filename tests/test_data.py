@@ -28,3 +28,46 @@ def test_csv_round_trip(tmp_path):
     p = tmp_path / "c.csv"
     write_candles_csv(p, cs)
     assert read_candles_csv(p, 60) == cs
+
+
+# ---- Kraken
+from tradeagent.data import (KrakenFeed, kraken_pair, parse_kraken_depth, parse_kraken_ohlc,  # noqa: E402
+                             parse_kraken_trades)
+
+
+def test_kraken_pair_names():
+    assert kraken_pair("BTC-USD") == "XBTUSD"
+    assert kraken_pair("eth-usd") == "ETHUSD"
+
+
+def test_parse_kraken_ohlc():
+    payload = {"error": [], "result": {"XXBTZUSD": [
+        [1765000000, "100.0", "103.0", "99.0", "102.0", "101.1", "5.5", 42],
+        [1765000900, "102.0", "104.0", "101.0", "103.5", "102.9", "3.0", 17],
+    ], "last": 1765000000}}
+    c = parse_kraken_ohlc(payload, 900)
+    assert [x.ts_open for x in c] == [1765000000, 1765000900]
+    assert (c[0].open, c[0].high, c[0].low, c[0].close, c[0].volume) == (100.0, 103.0, 99.0, 102.0, 5.5)
+    assert c[0].ts_close == 1765000900
+
+
+def test_parse_kraken_depth_and_trades():
+    depth = {"error": [], "result": {"XXBTZUSD": {"asks": [["101.0", "2.0", 1765000000]],
+                                                  "bids": [["100.0", "1.5", 1765000000]]}}}
+    b = parse_kraken_depth(depth, 7)
+    assert b.ts == 7 and b.bids[0] == (100.0, 1.5) and b.asks[0] == (101.0, 2.0)
+    trades = {"error": [], "result": {"XXBTZUSD": [
+        ["100.5", "0.1", 1765000001.5, "s", "m", "", 2],
+        ["100.4", "0.2", 1765000000.2, "b", "l", "", 1],
+    ], "last": "1765000001500000000"}}
+    t = parse_kraken_trades(trades)
+    assert [(x.ts, x.taker_side) for x in t] == [(1765000000, "buy"), (1765000001, "sell")]
+
+
+def test_kraken_errors_and_bad_interval():
+    import pytest
+
+    with pytest.raises(ValueError):
+        parse_kraken_ohlc({"error": ["EQuery:Unknown asset pair"], "result": {}}, 900)
+    with pytest.raises(ValueError):
+        KrakenFeed("BTC-USD", granularity_s=120)

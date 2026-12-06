@@ -19,15 +19,22 @@ Two things live here:
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                                   # 84 tests, offline
+python -m pytest -q                                   # 88 tests, offline
 
 # End-to-end on synthetic data (plumbing only; says nothing about edge)
 python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
 python -m tradeagent review --run-dir runs/demo       # writes runs/demo/review/*.md and a proposal
 
-# Paper trade on live Coinbase public data (no exchange key needed)
-python -m tradeagent paper --product BTC-USD --run-dir runs/paper
+# Paper trade on live public market data (no exchange account or key needed)
+python -m tradeagent paper --product BTC-USD --run-dir runs/paper                    # Coinbase
+python -m tradeagent paper --product BTC-USD --exchange kraken --run-dir runs/paper  # Kraken
 ```
+
+If your network blocks one exchange (a certificate named like `rpz...-landing` means a DNS filter
+is serving a "blocked" page), use the other with `--exchange`.
+
+Fees: `costs.taker_fee_bps` in `config/agent.json` is set to a conservative 40 bps per side, closer
+to what a small retail account pays than to institutional rates. Set it to your actual tier.
 
 The paper loop wakes 2 seconds after each candle closes (15-minute candles by default), so leave it
 running under `tmux`, `systemd` or similar. Run `review` once a day.
@@ -127,7 +134,7 @@ looks profitable.
 ```
 tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
               loop, journal, review, data (Coinbase + CSV), synth, cli
-tests/        one test file per module (84 tests)
+tests/        one test file per module (88 tests)
 config/       agent.json (limits), setups.json (finalists), calibration.json (after approval)
 research/     dated market research behind the setups
 docs/SPEC.md  spec, architecture, build plan, live gate

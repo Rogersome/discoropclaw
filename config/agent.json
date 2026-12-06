@@ -16,7 +16,7 @@
     "max_snapshot_age_candles": 2
   },
   "costs": {
-    "taker_fee_bps": 6.0,
+    "taker_fee_bps": 40.0,
     "slippage_bps": 2.0
   },
   "escalation": {

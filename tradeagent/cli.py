@@ -3,6 +3,7 @@
     python -m tradeagent replay --synthetic 3000 --run-dir runs/demo
     python -m tradeagent replay --candles data/btc_1m.csv --run-dir runs/btc
     python -m tradeagent paper --product BTC-USD --run-dir runs/paper
+    python -m tradeagent paper --product BTC-USD --exchange kraken --run-dir runs/paper
     python -m tradeagent review --run-dir runs/paper
     python -m tradeagent approve --proposal runs/paper/review/proposal-2026-12-06.json --note "looks right"
     python -m tradeagent reset-kill --run-dir runs/paper --note "reviewed drawdown, resuming"
@@ -109,23 +110,24 @@ def cmd_replay(args) -> int:
 
 
 def cmd_paper(args) -> int:
-    from .data import CoinbaseFeed
+    from .data import FEEDS
 
     agent = build_agent(args, args.product)
     if not agent.setups:
         print(f"No enabled setups for {args.product}", file=sys.stderr)
         return 2
-    feed = CoinbaseFeed(args.product, agent.cfg.granularity_s)
+    feed = FEEDS[args.exchange](args.product, agent.cfg.granularity_s)
     g = agent.cfg.granularity_s
+    name = args.exchange.capitalize()
     # Fail fast: check the data feed now rather than after the first candle closes.
     try:
         n = len(feed.candles())
     except Exception as e:
-        print(f"Cannot reach Coinbase: {e}", file=sys.stderr)
-        if "CERTIFICATE_VERIFY_FAILED" in str(e):
+        print(f"Cannot reach {name}: {e}", file=sys.stderr)
+        if "CERTIFICATE_VERIFY_FAILED" in str(e) or "SSLCertVerificationError" in str(e):
             print(SSL_HINT, file=sys.stderr)
         return 1
-    print(f"Coinbase OK: {n} candles received.")
+    print(f"{name} OK: {n} candles received.")
     print(f"Paper trading {args.product} every {g}s. Create {Path(args.run_dir) / 'KILL'} to stop adding risk.")
     while True:
         now = time.time()
@@ -178,12 +180,12 @@ def cmd_reset_kill(args) -> int:
 
 
 SSL_HINT = """\
-Something between this machine and the internet (antivirus HTTPS scanning, a work VPN or a proxy)
-is re-signing HTTPS traffic with a certificate Python does not trust.
-  1. Check who issued it: open https://api.exchange.coinbase.com/products/BTC-USD/ticker in a browser
-     and look at the certificate's issuer. Continue only if it is your antivirus, employer or VPN.
-  2. Make sure 'truststore' is installed (pip install -r requirements.txt) so Python uses the
-     operating system's certificate store, which already trusts that issuer.
+The certificate for this exchange is not trusted. Two common causes:
+  - The network blocks the exchange (a DNS filter answers with a "blocked" page; its certificate
+    often has a name like "rpz...-landing"). Use another exchange: --exchange kraken
+  - Antivirus HTTPS scanning, a work VPN or a proxy re-signs HTTPS traffic. Make sure 'truststore'
+    is installed (pip install -r requirements.txt) so Python uses the operating system's
+    certificate store, and check in a browser that the issuer is something you recognise.
 Do not disable certificate verification."""
 
 
@@ -223,6 +225,8 @@ def main(argv=None) -> int:
     pp = sub.add_parser("paper")
     common(pp, "runs/paper")
     pp.add_argument("--product", default="BTC-USD")
+    pp.add_argument("--exchange", choices=["coinbase", "kraken"], default="coinbase",
+                    help="public market data source (no account or key needed)")
     pp.add_argument("--max-candles", type=int, default=0)
     pp.set_defaults(fn=cmd_paper)
 
