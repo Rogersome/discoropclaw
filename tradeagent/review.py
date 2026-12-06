@@ -142,7 +142,8 @@ class ReviewResult:
 
 def run_review(journal: Journal, min_resolved_for_calibration: int = 200) -> ReviewResult:
     decisions = list(journal.read("decisions"))
-    candles = list(journal.read("candles"))
+    # De-duplicate: a restarted agent re-journals the candles it was handed.
+    candles = list({c["ts_open"]: c for c in journal.read("candles")}.values())
     fills = list(journal.read("fills"))
     trades = list(journal.read("trades"))
 

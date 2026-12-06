@@ -60,6 +60,10 @@ def parse_trades(payload: list) -> List[Trade]:
     return sorted(out, key=lambda t: t.ts)
 
 
+def parse_coinbase_ticker(payload: dict) -> float:
+    return float(payload["price"])
+
+
 class CoinbaseFeed:
     def __init__(self, product: str, granularity_s: int = 60, timeout_s: float = 5.0):
         import requests
@@ -84,6 +88,9 @@ class CoinbaseFeed:
 
     def trades(self) -> List[Trade]:
         return parse_trades(self._get(f"/products/{self.product}/trades", limit=1000))
+
+    def ticker(self) -> float:
+        return parse_coinbase_ticker(self._get(f"/products/{self.product}/ticker"))
 
 
 def kraken_pair(symbol: str) -> str:
@@ -125,6 +132,10 @@ def parse_kraken_trades(payload: dict) -> List[Trade]:
     return sorted(out, key=lambda t: t.ts)
 
 
+def parse_kraken_ticker(payload: dict) -> float:
+    return float(_kraken_result(payload)["c"][0])  # "c" = last trade [price, lot volume]
+
+
 class KrakenFeed:
     def __init__(self, product: str, granularity_s: int = 900, timeout_s: float = 5.0):
         import requests
@@ -150,6 +161,9 @@ class KrakenFeed:
 
     def trades(self) -> List[Trade]:
         return parse_kraken_trades(self._get("/Trades", count=1000))
+
+    def ticker(self) -> float:
+        return parse_kraken_ticker(self._get("/Ticker"))
 
 
 FEEDS = {"coinbase": CoinbaseFeed, "kraken": KrakenFeed}

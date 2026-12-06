@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tradeagent · live decisions</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface-1: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --long: #257de0; --short: #f47230; --neutral: #bdbdbd; --neutral-ink: #0b0b0b;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --good-text: #006c10; --bad-text: #b42a2b; --wash: rgba(37,125,224,0.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --long: #338ced; --short: #e76624; --neutral: #4a4a4a; --neutral-ink: #ffffff;
+    --good-text: #53c556; --bad-text: #eb6263; --wash: rgba(51,140,237,0.12);
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface-1: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --long: #338ced; --short: #e76624; --neutral: #4a4a4a; --neutral-ink: #ffffff;
+  --good-text: #53c556; --bad-text: #eb6263; --wash: rgba(51,140,237,0.12);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.viz-root { background: var(--page); color: var(--ink); min-height: 100vh; padding: 20px 24px 40px; }
+.wrap { max-width: 1280px; margin: 0 auto; }
+header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+header h1 { font-size: 18px; font-weight: 600; margin: 0; }
+.sub { color: var(--ink-2); font-size: 13px; }
+.spacer { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+        border: 1px solid var(--border); background: var(--surface-1); font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+button { font: inherit; color: var(--ink); background: var(--surface-1); border: 1px solid var(--border);
+         border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+button:hover { background: var(--wash); }
+button.danger { border-color: var(--critical); }
+button.seg { border-radius: 0; margin-left: -1px; }
+button.seg:first-child { border-radius: 8px 0 0 8px; margin-left: 0; }
+button.seg:last-child { border-radius: 0 8px 8px 0; }
+button.seg[aria-pressed="true"] { background: var(--wash); font-weight: 600; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.tile .label { color: var(--ink-2); font-size: 13px; }
+.tile .value { font-size: 24px; font-weight: 600; margin-top: 2px; white-space: nowrap; }
+.tile .note { color: var(--ink-2); font-size: 12px; margin-top: 2px; min-height: 17px; }
+.up { color: var(--good-text); } .down { color: var(--bad-text); }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 16px 0 10px; }
+h2 { font-size: 15px; font-weight: 600; margin: 0; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; }
+.badge { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; }
+.decision h3 { margin: 0; font-size: 15px; }
+.decision .head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.segbar { display: flex; gap: 2px; height: 28px; margin: 6px 0 4px; }
+.segbar div { border-radius: 4px; color: #fff; font-size: 12px; font-weight: 600; display: flex;
+              align-items: center; padding-left: 6px; overflow: hidden; white-space: nowrap; min-width: 0; }
+.legend { display: flex; gap: 14px; color: var(--ink-2); font-size: 12px; flex-wrap: wrap; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.key-rect { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.key-line { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
+.facts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 16px; margin: 12px 0; font-size: 13px; }
+.facts .k { color: var(--ink-2); }
+.checks { list-style: none; padding: 0; margin: 8px 0 0; font-size: 13px; }
+.checks li { display: grid; grid-template-columns: 20px 1fr auto; gap: 6px; padding: 3px 0;
+             border-top: 1px solid var(--grid); }
+.checks li .v { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.outcome { margin-top: 10px; font-size: 13px; padding: 8px 10px; border-radius: 8px; background: var(--wash); }
+details { margin-top: 10px; font-size: 13px; color: var(--ink-2); }
+details summary { cursor: pointer; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+       border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.12);
+       min-width: 150px; display: none; z-index: 2; }
+.tip .t { color: var(--ink-2); margin-bottom: 4px; }
+.tip .r { display: flex; align-items: center; gap: 8px; }
+.tip .r b { font-variant-numeric: tabular-nums; }
+.tip .r span.n { color: var(--ink-2); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; color: var(--ink-2); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--axis); }
+td { padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.nw { white-space: nowrap; }
+#snapshot { columns: 5 150px; column-gap: 24px; }
+pre { white-space: pre-wrap; word-break: break-all; font: 12px/1.5 ui-monospace, Consolas, monospace;
+      margin: 0; color: var(--ink); }
+.empty { color: var(--ink-2); padding: 24px 0; text-align: center; }
+.scroll { max-height: 360px; overflow: auto; }
+.scroll thead th { position: sticky; top: 0; background: var(--surface-1); }
+.banner { padding: 10px 14px; border-radius: 10px; margin-bottom: 12px; border: 1px solid var(--critical);
+          background: var(--surface-1); display: none; }
+footer { color: var(--ink-2); font-size: 12px; margin-top: 24px; }
+</style>
+</head>
+<body>
+<div class="viz-root"><div class="wrap">
+  <header>
+    <h1>tradeagent · <span id="product">…</span></h1>
+    <span class="pill" id="status"><span class="dot" id="status-dot"></span><span id="status-text">Connecting…</span></span>
+    <span class="sub" id="meta"></span>
+    <span class="spacer"></span>
+    <button id="kill-btn" class="danger" type="button">Stop new risk</button>
+    <button id="theme-btn" type="button" title="Switch light / dark">Theme</button>
+  </header>
+  <div class="banner" id="banner"></div>
+
+  <section class="tiles" id="tiles"></section>
+
+  <div class="row">
+    <h2>Latest decision</h2><span class="sub" id="decision-time"></span>
+  </div>
+  <section class="grid2" id="decisions"></section>
+
+  <div class="row">
+    <h2>Price and trades</h2>
+    <span class="spacer"></span>
+    <span role="group" aria-label="Time range" id="ranges"></span>
+  </div>
+  <section class="card"><div class="chart" id="price-chart"></div></section>
+
+  <div class="row"><h2>How confident the model was, candle by candle</h2>
+    <span class="legend"><span><i class="key-line" style="background:var(--long)"></i>P(long first)</span>
+    <span><i class="key-line" style="background:var(--short)"></i>P(short first)</span>
+    <span><i class="key-line" style="background:var(--ink-2)"></i>Fire threshold</span></span>
+  </div>
+  <section class="grid2" id="prob-charts"></section>
+
+  <div class="row"><h2>Activity</h2><span class="sub">Fills, closed trades, escalations and errors, newest first</span></div>
+  <section class="card"><div id="activity" class="scroll"></div></section>
+
+  <div class="row"><h2>Decision log</h2><span class="sub">Every setup on every candle, newest first</span></div>
+  <section class="card"><div id="log" class="scroll"></div></section>
+
+  <div class="row"><h2>State sent to the model</h2><span class="sub" id="snap-meta"></span></div>
+  <section class="card"><pre id="snapshot"></pre></section>
+
+  <footer>Paper trading. Decisions use closed candles only; the live price is for display. Times are in your local time zone.
+    This page reads <span id="run-dir"></span> and updates every 3 seconds.</footer>
+</div></div>
+
+<script>
+"use strict";
+const TOKEN = "__TOKEN__";
+const RANGES = [["6h", 6 * 3600], ["24h", 86400], ["3d", 3 * 86400], ["All", Infinity]];
+let S = null, V = "", rangeS = 86400, lastOk = 0;
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(name).trim();
+
+/* ---------- formatting ---------- */
+const fmtPx = (x) => x == null ? "—" : Number(x).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtPct = (x, d = 0) => x == null || !isFinite(x) ? "—" : (100 * x).toFixed(d) + "%";
+const fmtSigned = (x, d = 2) => (x >= 0 ? "+" : "−") + Math.abs(100 * x).toFixed(d) + "%";
+const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const fmtDT = (t) => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const fmtQty = (q) => Math.abs(q).toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+function ago(sec) { sec = Math.max(0, Math.round(sec)); if (sec < 90) return sec + " s ago"; if (sec < 5400) return Math.round(sec / 60) + " min ago"; return Math.round(sec / 3600) + " h ago"; }
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) { if (k === "style") e.style.cssText = v; else if (k === "class") e.className = v; else e.setAttribute(k, v); }
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+}
+const SVGNS = "http://www.w3.org/2000/svg";
+function s(tag, attrs = {}, text) { const e = document.createElementNS(SVGNS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text != null) e.textContent = text; return e; }
+
+/* status: icon + label, never colour alone */
+const STATUS = {
+  safe: ["✓", "Safe", "--good"], near_limit: ["▲", "Near limit", "--warning"], halt: ["■", "Halted", "--critical"],
+  fire: ["●", "Fire", "--good"], blocked: ["○", "No trade", "--ink-2"], skipped: ["–", "Skipped", "--ink-2"],
+};
+function statusBadge(key, text) {
+  const [icon, label, color] = STATUS[key];
+  return el("span", { class: "badge" }, el("span", { style: `color:var(${color})`, "aria-hidden": "true" }, icon), text || label);
+}
+
+/* ---------- data helpers ---------- */
+function latestBy(arr, key) { const m = new Map(); for (const r of arr) { const k = r[key]; if (!m.has(k) || m.get(k).t <= r.t) m.set(k, r); } return m; }
+function lastStep() { return S && S.steps.length ? S.steps[S.steps.length - 1] : null; }
+function stepAt(t) { if (!S) return null; for (let i = S.steps.length - 1; i >= 0; i--) if (S.steps[i].t === t) return S.steps[i]; return null; }
+function windowStart() {
+  const c = S.candles; if (!c.length) return 0;
+  const end = c[c.length - 1].ts_close; return rangeS === Infinity ? c[0].ts_open : end - rangeS;
+}
+
+/* ---------- polling ---------- */
+async function poll() {
+  try {
+    const r = await fetch("/api/state?v=" + encodeURIComponent(V), { cache: "no-store" });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    lastOk = Date.now();
+    if (!d.unchanged) { S = d; V = d.v; renderAll(); }
+    else if (S) { S.live = d.live; S.kill_file = d.kill_file; S.server_time = d.server_time; }
+    renderLive();
+    $("banner").style.display = "none";
+  } catch (e) {
+    $("banner").style.display = "block";
+    $("banner").textContent = "Cannot reach the dashboard server (" + e.message + "). Is `python -m tradeagent ui` still running?";
+  }
+}
+
+/* ---------- header, tiles, controls (also refreshed every second) ---------- */
+function renderLive() {
+  if (!S || !S.meta) return;
+  const now = Date.now() / 1000, g = S.meta.granularity_s, st = lastStep();
+  const lastT = st ? st.t : (S.decisions.length ? S.decisions[S.decisions.length - 1].t : null);
+  let dot = "--ink-2", text = "Waiting for the first candle";
+  if (lastT != null) {
+    const age = now - lastT;
+    if (age > 2 * g + 60) { dot = "--critical"; text = "No update for " + ago(age).replace(" ago", "") + " — is the agent running?"; }
+    else { dot = "--good"; text = "Running · last decision " + ago(age); }
+  }
+  $("status-dot").style.background = `var(${dot})`;
+  $("status-text").textContent = text;
+
+  const tiles = $("tiles"); tiles.replaceChildren();
+  const tile = (label, value, note, cls) => tiles.append(el("div", { class: "card tile" },
+    el("div", { class: "label" }, label), el("div", { class: "value" + (cls ? " " + cls : "") }, value), el("div", { class: "note" }, note || "")));
+
+  const live = S.live;
+  if (live && live.price != null) tile("Live price", fmtPx(live.price), `${live.exchange} · ${ago(now - live.ts)}` + (live.error ? " · retrying" : ""));
+  else tile("Live price", "—", live ? (live.error ? "Error: " + live.error.slice(0, 60) : "Loading…") : "Start the UI with --exchange kraken");
+
+  const lastCandle = S.candles.length ? S.candles[S.candles.length - 1] : null;
+  tile("Last decision price", fmtPx(st && st.price != null ? st.price : lastCandle && lastCandle.close),
+       lastCandle ? "Close of the " + fmtTime(lastCandle.ts_open) + " candle" : "");
+
+  if (st && st.equity != null) {
+    const day = st.day_start_equity ? st.equity / st.day_start_equity - 1 : null;
+    tiles.append(el("div", { class: "card tile" }, el("div", { class: "label" }, "Paper equity"),
+      el("div", { class: "value" }, fmtPx(st.equity)),
+      el("div", { class: "note" }, day == null ? "" : el("span", { class: day > 0 ? "up" : day < 0 ? "down" : "" }, fmtSigned(day) + " today"))));
+  } else tile("Paper equity", "—", "Restart the agent after updating to see this");
+
+  if (st && st.position_qty) {
+    const long = st.position_qty > 0, b = st.bracket;
+    tile("Position", (long ? "Long " : "Short ") + fmtQty(st.position_qty), b ? `${b.setup} · stop ${fmtPx(b.sl)} · target ${fmtPx(b.tp)}` : "");
+  } else tile("Position", "Flat", "No open trade");
+
+  const risk = st && st.det_risk ? st.det_risk : null;
+  const rt = el("div", { class: "card tile" }, el("div", { class: "label" }, "Risk layer"));
+  const rv = el("div", { class: "value", style: "font-size:20px" });
+  if (risk) rv.append(statusBadge(risk)); else rv.append("—");
+  rt.append(rv);
+  let rnote = "";
+  if (st && st.peak_equity) rnote = "Drawdown " + fmtPct(1 - st.equity / st.peak_equity, 1) + " of " + fmtPct(S.meta.risk.max_drawdown) + " limit";
+  if (S.kill_file) rnote = "KILL file present: no new risk";
+  if (st && st.kill_latched) rnote = "Kill switch tripped: " + st.kill_reason;
+  rt.append(el("div", { class: "note" }, rnote)); tiles.append(rt);
+
+  const next = Math.ceil(now / g) * g + 2;
+  const left = Math.max(0, next - now);
+  tile("Next decision in", `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, "0")}`, "At " + fmtTime(next) + ` · every ${g / 60} min`);
+
+  const kb = $("kill-btn");
+  kb.textContent = S.kill_file ? "Resume new risk" : "Stop new risk";
+  kb.className = S.kill_file ? "" : "danger";
+}
+
+/* ---------- latest decision cards ---------- */
+function checksFor(d, setup) {
+  const g = S.meta.gate, dec = d.decision, p = d.cal_direction_probs, dir = dec.direction;
+  const step = stepAt(d.t), codeRisk = step ? step.det_risk : null;
+  const reasons = d.gate.reasons || [];
+  const out = [];
+  out.push([dec.setup_quality >= g.min_setup_quality, `Setup quality at least ${g.min_setup_quality}`, `${dec.setup_quality} / 3`]);
+  const allowed = setup ? setup.allowed_directions : ["long", "short"];
+  out.push([dir !== "neutral" && allowed.includes(dir), "Direction is tradeable for this setup",
+            dir === "neutral" ? "neutral" : allowed.includes(dir) ? dir : `${dir} (setup is ${allowed.join("/")} only)`]);
+  const pd = dir === "neutral" ? null : p[dir];
+  out.push([pd != null && pd > g.min_direction_prob, `Confidence above ${fmtPct(g.min_direction_prob)}`, pd == null ? "—" : `${fmtPct(pd, 1)} ${dir}`]);
+  const riskOk = !reasons.some((r) => r.startsWith("risk_state"));
+  out.push([riskOk, "Risk state safe (model and code)", `model ${dec.risk_state} · code ${codeRisk || (riskOk ? "safe" : "?")}`]);
+  if (g.block_toxic_flow) out.push([!dec.toxic_flow, "No toxic order flow", `${dec.toxic_flow ? "yes" : "no"} (${fmtPct(dec.toxic_flow_prob)})`]);
+  const noEdge = reasons.some((r) => r.startsWith("no edge"));
+  out.push([d.gate.fire ? true : noEdge ? false : null, "Positive edge after fees and slippage",
+            d.gate.fire ? `full Kelly ${d.gate.full_kelly.toFixed(2)}×` : noEdge ? "Kelly ≤ 0" : "not reached"]);
+  return out;
+}
+
+function renderDecisions() {
+  const box = $("decisions"); box.replaceChildren();
+  const setups = S.meta.setups;
+  const latest = latestBy(S.decisions, "setup");
+  if (!setups.length) { box.append(el("div", { class: "card empty" }, "No enabled setups for " + S.meta.product)); return; }
+  let tmax = null;
+  for (const setup of setups) {
+    const d = latest.get(setup.name);
+    const card = el("div", { class: "card decision" });
+    const head = el("div", { class: "head" }, el("h3", {}, setup.name), el("span", { class: "sub" }, setup.allowed_directions.join(" / ") + " · " + setup.horizon_candles + " candles"));
+    card.append(head);
+    if (!d) { card.append(el("div", { class: "empty" }, "No decision yet. The first one comes after the next candle closes.")); box.append(card); continue; }
+    tmax = Math.max(tmax || 0, d.t);
+    head.append(el("span", { class: "spacer", style: "flex:1" }), statusBadge(d.gate.fire ? "fire" : d.skipped ? "skipped" : "blocked"));
+
+    const p = d.cal_direction_probs, parts = [["Long", p.long, "--long", "#fff"], ["Short", p.short, "--short", "#fff"], ["Neutral", p.neutral, "--neutral", "var(--neutral-ink)"]];
+    const bar = el("div", { class: "segbar", role: "img", "aria-label": parts.map(([n, v]) => `${n} ${fmtPct(v)}`).join(", ") });
+    for (const [name, v, color, ink] of parts) {
+      if (v <= 0) continue;
+      const seg = el("div", { style: `flex:${v} 1 0;background:var(${color});color:${ink}`, title: `${name}: ${fmtPct(v, 1)}` });
+      seg.textContent = fmtPct(v); bar.append(seg);
+    }
+    card.append(el("div", { class: "sub" }, "Which barrier is hit first within the horizon (calibrated)"), bar,
+      el("div", { class: "legend" }, ...parts.map(([n, , c]) => el("span", {}, el("i", { class: "key-rect", style: `background:var(${c})` }), n))));
+    requestAnimationFrame(() => { for (const seg of bar.children) if (seg.scrollWidth > seg.clientWidth) seg.textContent = ""; });
+
+    const dec = d.decision, rp = dec.regime_probs;
+    const facts = el("div", { class: "facts" },
+      el("span", { class: "k" }, "Regime"), el("span", {}, `${dec.regime.replace("_", " ")} (${fmtPct(rp[dec.regime])})`),
+      el("span", { class: "k" }, "Setup quality"), el("span", {}, "●".repeat(dec.setup_quality) + "○".repeat(3 - dec.setup_quality) + `  ${dec.setup_quality}/3`),
+      el("span", { class: "k" }, "Toxic flow"), el("span", {}, `${dec.toxic_flow ? "Yes" : "No"} (${fmtPct(dec.toxic_flow_prob)})`),
+      el("span", { class: "k" }, "Model's risk view"), el("span", {}, dec.risk_state.replace("_", " ")));
+    card.append(facts);
+
+    const ul = el("ul", { class: "checks" });
+    for (const [ok, label, val] of checksFor(d, setup)) {
+      const icon = ok === true ? ["✓", "--good"] : ok === false ? ["✗", "--critical"] : ["–", "--ink-2"];
+      ul.append(el("li", {}, el("span", { style: `color:var(${icon[1]});font-weight:700`, "aria-label": ok === true ? "pass" : ok === false ? "fail" : "not checked" }, icon[0]), el("span", {}, label), el("span", { class: "v" }, val)));
+    }
+    card.append(el("div", { class: "sub", style: "margin-top:4px" }, "Gate: all must pass to open a trade"), ul);
+
+    let outcome = null;
+    if (d.fill) {
+      const f = d.fill, sz = d.size || {};
+      outcome = `Opened ${f.qty > 0 ? "long" : "short"} ${fmtQty(f.qty)} at ${fmtPx(f.price)} · ${fmtPct(sz.frac, 1)} of equity` + (sz.cap_binding ? " (position cap was the limit, not Kelly)" : "");
+    } else if (d.skipped) outcome = d.skipped;
+    else if (d.gate.fire && d.escalation) outcome = "Escalated, no fill";
+    if (d.escalation) outcome = (outcome ? outcome + " · " : "") + `Opus: ${d.escalation.action} (×${d.escalation.size_multiplier}) — ${d.escalation.reasoning}`;
+    if (outcome) card.append(el("div", { class: "outcome" }, outcome));
+
+    card.append(el("details", {}, el("summary", {}, "Thesis and invalidation"),
+      el("p", {}, setup.thesis), el("p", {}, el("b", {}, "Invalidated if: "), setup.invalidation)));
+    box.append(card);
+  }
+  $("decision-time").textContent = tmax ? "Decided " + fmtDT(tmax) + " from the candle that had just closed" : "";
+}
+
+/* ---------- charts ---------- */
+function niceTicks(min, max, n = 5) {
+  const span = max - min || Math.abs(max) || 1, step0 = span / n, mag = 10 ** Math.floor(Math.log10(step0)), err = step0 / mag;
+  const step = (err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1) * mag, out = [];
+  for (let v = Math.ceil(min / step) * step; v <= max + step * 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+function timeTicks(t0, t1) {
+  const steps = [900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800];
+  const step = steps.find((st) => (t1 - t0) / st <= 7) || 604800;
+  const out = []; const off = new Date().getTimezoneOffset() * 60;
+  for (let t = Math.ceil((t0 - off) / step) * step + off; t <= t1; t += step) out.push(t);
+  return { ticks: out, daily: step >= 86400 };
+}
+function frame(container, height, padL = 64, padR = 16) {
+  const w = Math.max(320, container.clientWidth), pad = { l: padL, r: padR, t: 12, b: 26 };
+  const svg = s("svg", { viewBox: `0 0 ${w} ${height}`, height, role: "img" });
+  container.append(svg);
+  return { svg, w, h: height, pad, iw: w - pad.l - pad.r, ih: height - pad.t - pad.b };
+}
+function axes(F, xs, ys, xTicks, yTicks, yFmt) {
+  const g = s("g");
+  for (const v of yTicks) {
+    const y = ys(v);
+    g.append(s("line", { x1: F.pad.l, x2: F.w - F.pad.r, y1: y, y2: y, stroke: css("--grid"), "stroke-width": 1 }));
+    g.append(s("text", { x: F.pad.l - 8, y: y + 4, "text-anchor": "end", "font-size": 11, fill: css("--ink-2"), style: "font-variant-numeric:tabular-nums" }, yFmt(v)));
+  }
+  g.append(s("line", { x1: F.pad.l, x2: F.w - F.pad.r, y1: F.h - F.pad.b, y2: F.h - F.pad.b, stroke: css("--axis"), "stroke-width": 1 }));
+  for (const t of xTicks.ticks) {
+    const x = xs(t);
+    if (x < F.pad.l + 10 || x > F.w - F.pad.r - 10) continue;
+    g.append(s("text", { x, y: F.h - 8, "text-anchor": "middle", "font-size": 11, fill: css("--ink-2") },
+      xTicks.daily ? new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : fmtTime(t)));
+  }
+  F.svg.append(g);
+}
+function crosshair(F, container, xs, points, onTip) {
+  const tip = el("div", { class: "tip" }); container.append(tip);
+  const line = s("line", { y1: F.pad.t, y2: F.h - F.pad.b, stroke: css("--axis"), "stroke-width": 1, visibility: "hidden" });
+  const marks = s("g", { visibility: "hidden" });
+  F.svg.append(line, marks);
+  const hit = s("rect", { x: F.pad.l, y: F.pad.t, width: F.iw, height: F.ih, fill: "transparent", tabindex: 0 });
+  F.svg.append(hit);
+  const show = (i, clientX) => {
+    const pt = points[i]; if (!pt) return;
+    const x = xs(pt.t); line.setAttribute("x1", x); line.setAttribute("x2", x); line.setAttribute("visibility", "visible");
+    marks.replaceChildren(); marks.setAttribute("visibility", "visible");
+    tip.replaceChildren(...onTip(pt, marks, x)); tip.style.display = "block";
+    const box = container.getBoundingClientRect(), scale = box.width / F.w;
+    let left = x * scale + 14; if (left + tip.offsetWidth > box.width) left = x * scale - tip.offsetWidth - 14;
+    tip.style.left = left + "px"; tip.style.top = (F.pad.t + 4) + "px";
+  };
+  let idx = points.length - 1;
+  hit.addEventListener("pointermove", (e) => {
+    const box = F.svg.getBoundingClientRect(), x = (e.clientX - box.left) * (F.w / box.width);
+    let best = 0, bd = Infinity; points.forEach((p, i) => { const d = Math.abs(xs(p.t) - x); if (d < bd) { bd = d; best = i; } });
+    idx = best; show(best);
+  });
+  const hide = () => { line.setAttribute("visibility", "hidden"); marks.setAttribute("visibility", "hidden"); tip.style.display = "none"; };
+  hit.addEventListener("pointerleave", hide); hit.addEventListener("blur", hide);
+  hit.addEventListener("focus", () => show(idx));
+  hit.addEventListener("keydown", (e) => { if (e.key === "ArrowLeft") idx = Math.max(0, idx - 1); else if (e.key === "ArrowRight") idx = Math.min(points.length - 1, idx + 1); else return; e.preventDefault(); show(idx); });
+}
+function tipRow(color, value, name) { return el("div", { class: "r" }, el("i", { class: "key-line", style: `background:${color}` }), el("b", {}, value), el("span", { class: "n" }, name)); }
+function ringDot(x, y, fill, r = 4.5) { return s("circle", { cx: x, cy: y, r, fill, stroke: css("--surface-1"), "stroke-width": 2 }); }
+
+function renderPrice() {
+  const box = $("price-chart"); box.replaceChildren();
+  const t0 = windowStart(), cs = S.candles.filter((c) => c.ts_close >= t0);
+  if (cs.length < 2) { box.append(el("div", { class: "empty" }, "Price history appears after the agent's first candle.")); return; }
+  const st = lastStep(), b = st && st.bracket;
+  const fills = S.fills.filter((f) => f.ts >= cs[0].ts_close - S.meta.granularity_s);
+  let lo = Math.min(...cs.map((c) => c.close)), hi = Math.max(...cs.map((c) => c.close));
+  if (b) { lo = Math.min(lo, b.sl, b.tp); hi = Math.max(hi, b.sl, b.tp); }
+  const padY = (hi - lo) * 0.08 || hi * 0.001; lo -= padY; hi += padY;
+  const F = frame(box, 280, 72, b ? 120 : 16);
+  const ta = cs[0].ts_close, tb = cs[cs.length - 1].ts_close;
+  const xs = (t) => F.pad.l + ((t - ta) / (tb - ta || 1)) * F.iw, ys = (v) => F.pad.t + (1 - (v - lo) / (hi - lo)) * F.ih;
+  axes(F, xs, ys, timeTicks(ta, tb), niceTicks(lo, hi, 5), (v) => v.toLocaleString("en-US", { maximumFractionDigits: 0 }));
+  const ink = css("--ink");
+  F.svg.append(s("path", { d: cs.map((c, i) => `${i ? "L" : "M"}${xs(c.ts_close).toFixed(1)},${ys(c.close).toFixed(1)}`).join(""), fill: "none", stroke: ink, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  if (b) {
+    for (const [lvl, label, color] of [[b.tp, "Target", "--good"], [b.sl, "Stop", "--critical"]]) {
+      const y = ys(lvl), x0 = Math.max(F.pad.l, xs(b.entry_ts));
+      F.svg.append(s("line", { x1: x0, x2: F.w - F.pad.r, y1: y, y2: y, stroke: css(color), "stroke-width": 1.5 }));
+      F.svg.append(s("text", { x: F.w - F.pad.r + 6, y: y + 4, "font-size": 11, fill: css("--ink-2") }, `${label} ${fmtPx(lvl)}`));
+    }
+  }
+  for (const f of fills) {
+    const x = xs(Math.min(Math.max(f.ts, ta), tb)), y = ys(f.price), entry = f.reason.startsWith("entry");
+    F.svg.append(entry ? ringDot(x, y, css(f.qty > 0 ? "--long" : "--short"), 5.5)
+                       : s("circle", { cx: x, cy: y, r: 5, fill: css("--surface-1"), stroke: ink, "stroke-width": 2 }));
+  }
+  const points = cs.map((c) => ({ t: c.ts_close, c }));
+  crosshair(F, box, xs, points, (pt, marks, x) => {
+    marks.append(ringDot(x, ys(pt.c.close), ink, 4));
+    const rows = [el("div", { class: "t" }, "Candle " + fmtDT(pt.c.ts_open) + " – " + fmtTime(pt.c.ts_close)), tipRow(ink, fmtPx(pt.c.close), "close"),
+      el("div", { class: "r" }, el("span", { class: "n" }, `high ${fmtPx(pt.c.high)} · low ${fmtPx(pt.c.low)}`))];
+    for (const f of fills) if (Math.abs(f.ts - pt.t) < S.meta.granularity_s / 2 + 5)
+      rows.push(el("div", { class: "r" }, el("b", {}, (f.reason.startsWith("entry") ? (f.qty > 0 ? "Bought " : "Sold ") : "Exit ") + fmtQty(f.qty) + " @ " + fmtPx(f.price)), el("span", { class: "n" }, f.reason.split(" [")[0])));
+    return rows;
+  });
+  box.append(el("div", { class: "legend", style: "margin-top:6px" },
+    el("span", {}, el("i", { class: "key-rect", style: "background:var(--long);border-radius:50%" }), "Long entry"),
+    el("span", {}, el("i", { class: "key-rect", style: "background:var(--short);border-radius:50%" }), "Short entry"),
+    el("span", {}, el("i", { class: "key-rect", style: `border:2px solid var(--ink);border-radius:50%` }), "Exit"),
+    b ? el("span", {}, "Open trade: green line = target, red line = stop") : ""));
+}
+
+function renderProb() {
+  const box = $("prob-charts"); box.replaceChildren();
+  const t0 = windowStart(), thr = S.meta.gate.min_direction_prob;
+  const cards = S.meta.setups.map((setup) => {
+    const card = el("div", { class: "card" }, el("h3", { style: "margin:0 0 6px;font-size:14px" }, setup.name));
+    const chart = el("div", { class: "chart" }); card.append(chart); box.append(card);
+    return [setup, card, chart];
+  });
+  for (const [setup, card, chart] of cards) {  // drawn after every card is in the grid, so widths are final
+    const ds = S.decisions.filter((d) => d.setup === setup.name && d.t >= t0).sort((a, b) => a.t - b.t);
+    if (ds.length < 2) { chart.append(el("div", { class: "empty" }, ds.length ? "One decision so far; the line starts with the second." : "No decisions yet.")); continue; }
+    const F = frame(chart, 180, 44, 16);
+    const ta = ds[0].t, tb = ds[ds.length - 1].t;
+    const xs = (t) => F.pad.l + ((t - ta) / (tb - ta || 1)) * F.iw, ys = (v) => F.pad.t + (1 - v) * F.ih;
+    axes(F, xs, ys, timeTicks(ta, tb), [0, 0.25, 0.5, 0.75, 1], (v) => fmtPct(v));
+    F.svg.append(s("line", { x1: F.pad.l, x2: F.w - F.pad.r, y1: ys(thr), y2: ys(thr), stroke: css("--ink-2"), "stroke-width": 1 }));
+    F.svg.append(s("text", { x: F.w - F.pad.r, y: ys(thr) - 5, "text-anchor": "end", "font-size": 11, fill: css("--ink-2") }, "fire above " + fmtPct(thr)));
+    for (const [key, color] of [["long", css("--long")], ["short", css("--short")]]) {
+      F.svg.append(s("path", { d: ds.map((d, i) => `${i ? "L" : "M"}${xs(d.t).toFixed(1)},${ys(d.cal_direction_probs[key]).toFixed(1)}`).join(""), fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    }
+    for (const d of ds) if (d.gate.fire) F.svg.append(ringDot(xs(d.t), ys(d.cal_direction_probs[d.decision.direction]), css(d.decision.direction === "long" ? "--long" : "--short"), 5));
+    const last = ds[ds.length - 1];
+    crosshair(F, chart, xs, ds.map((d) => ({ t: d.t, d })), (pt, marks, x) => {
+      const p = pt.d.cal_direction_probs;
+      marks.append(ringDot(x, ys(p.long), css("--long"), 4), ringDot(x, ys(p.short), css("--short"), 4));
+      const reasons = pt.d.gate.reasons || [];
+      return [el("div", { class: "t" }, "Decided " + fmtDT(pt.t)), tipRow(css("--long"), fmtPct(p.long, 1), "long first"),
+        tipRow(css("--short"), fmtPct(p.short, 1), "short first"), tipRow(css("--neutral"), fmtPct(p.neutral, 1), "neither"),
+        el("div", { class: "r", style: "margin-top:4px" }, el("b", {}, pt.d.gate.fire ? "Fired" : "No trade"), el("span", { class: "n" }, reasons[0] || ""))];
+    });
+    card.append(el("div", { class: "sub", style: "margin-top:4px" }, `Latest: long ${fmtPct(last.cal_direction_probs.long)} · short ${fmtPct(last.cal_direction_probs.short)} · ${ds.filter((d) => d.gate.fire).length} fired in this range`));
+  }
+}
+
+/* ---------- tables ---------- */
+function table(headers, rows, empty) {
+  if (!rows.length) return el("div", { class: "empty" }, empty);
+  return el("table", {}, el("thead", {}, el("tr", {}, ...headers.map((h) => el("th", {}, h)))),
+    el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c, i) => el("td", i === 0 ? { class: "num" } : i < r.length - 1 ? { class: "nw" } : {}, c))))));
+}
+function renderActivity() {
+  const ev = [];
+  for (const f of S.fills) ev.push([f.ts, "Fill", f.setup || "", `${f.qty > 0 ? "Buy" : "Sell"} ${fmtQty(f.qty)} @ ${fmtPx(f.price)} · fee ${f.fee.toFixed(2)} · ${f.reason}`]);
+  for (const t of S.trades) ev.push([t.exit_ts, "Trade closed", t.setup, `${t.direction} ${fmtPx(t.entry_px)} → ${fmtPx(t.exit_px)} (${t.exit}) · ${fmtSigned(t.ret)}`]);
+  for (const e of S.escalations) ev.push([e.t, "Escalation", e.setup, `${e.kind}: ${e.reason} → ${e.verdict.action} ×${e.verdict.size_multiplier} (${e.verdict.source}) ${e.verdict.reasoning}`]);
+  for (const e of S.errors) ev.push([e.t, "Error", "", e.error]);
+  ev.sort((a, b) => b[0] - a[0]);
+  $("activity").replaceChildren(table(["Time", "Event", "Setup", "Detail"], ev.slice(0, 100).map((r) => [fmtDT(r[0]), r[1], r[2], r[3]]), "Nothing yet. Fills, trades, escalations and errors will appear here."));
+}
+function renderLog() {
+  const rows = S.decisions.slice(-300).reverse().map((d) => {
+    const p = d.cal_direction_probs, dir = d.decision.direction;
+    return [fmtDT(d.t), d.setup, `${dir} ${dir === "neutral" ? "" : fmtPct(p[dir])}`, d.decision.regime.replace("_", " "), `${d.decision.setup_quality}/3`,
+      d.gate.fire ? (d.fill ? "Opened" : d.skipped ? "Skipped" : "Fired, no fill") : "No trade", (d.gate.reasons || []).join("; ")];
+  });
+  $("log").replaceChildren(table(["Time", "Setup", "Direction", "Regime", "Quality", "Outcome", "Why not"], rows, "No decisions yet."));
+}
+function renderSnapshot() {
+  const st = [...S.steps].reverse().find((x) => x.snapshot);
+  $("snapshot").textContent = st ? st.snapshot.split(" ").join("\n") : "Appears after the first candle (needs the updated agent).";
+  $("snap-meta").textContent = st ? `about ${st.tokens} tokens · ${fmtDT(st.t)}` : "";
+}
+
+/* ---------- top-level ---------- */
+function renderAll() {
+  $("product").textContent = S.meta.product;
+  $("meta").textContent = `paper · decider: ${S.meta.decider} · ${S.meta.granularity_s / 60}-min candles · fee ${S.meta.fee_bps} bps`;
+  $("run-dir").textContent = S.meta.run_dir;
+  renderLive(); renderDecisions(); renderPrice(); renderProb(); renderActivity(); renderLog(); renderSnapshot();
+}
+function renderRanges() {
+  const g = $("ranges"); g.replaceChildren();
+  for (const [label, sec] of RANGES) {
+    const b = el("button", { class: "seg", type: "button", "aria-pressed": String(sec === rangeS) }, label);
+    b.onclick = () => { rangeS = sec; renderRanges(); if (S) { renderPrice(); renderProb(); } };
+    g.append(b);
+  }
+}
+$("kill-btn").onclick = async () => {
+  const stop = !(S && S.kill_file);
+  if (!stop && !confirm("Allow the agent to open new trades again?")) return;
+  const r = await fetch("/api/kill", { method: "POST", headers: { "Content-Type": "application/json", "X-Dashboard-Token": TOKEN }, body: JSON.stringify({ action: stop ? "stop" : "resume" }) });
+  const d = await r.json(); if (S) S.kill_file = d.kill_file; V = ""; poll();
+};
+$("theme-btn").onclick = () => {
+  const cur = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  document.documentElement.dataset.theme = cur === "dark" ? "light" : "dark";
+  localStorage.setItem("theme", document.documentElement.dataset.theme); if (S) renderAll();
+};
+if (localStorage.getItem("theme")) document.documentElement.dataset.theme = localStorage.getItem("theme");
+let resizeT; addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => S && (renderPrice(), renderProb()), 150); });
+renderRanges(); poll(); setInterval(poll, 3000); setInterval(renderLive, 1000);
+</script>
+</body>
+</html>

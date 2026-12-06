@@ -19,7 +19,7 @@ Two things live here:
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                                   # 88 tests, offline
+python -m pytest -q                                   # 93 tests, offline
 
 # End-to-end on synthetic data (plumbing only; says nothing about edge)
 python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
@@ -44,6 +44,27 @@ a proxy is re-signing HTTPS traffic. `pip install -r requirements.txt` installs 
 makes the agent verify against your operating system's certificate store (the one your browser
 uses). Check in a browser that the certificate's issuer is something you recognise. Never turn
 verification off.
+
+## Live dashboard
+
+Run the agent in one terminal and the dashboard in another:
+
+```bash
+python -m tradeagent paper --product BTC-USD --exchange kraken --run-dir runs/paper
+python -m tradeagent ui    --run-dir runs/paper --exchange kraken     # opens http://127.0.0.1:8765
+```
+
+It shows, for the latest candle, each setup's probabilities (long first / short first / neither),
+every gate check with a pass or fail and the value behind it, the risk layer's state, the open
+position with its stop and target, and what Opus decided when it was asked. Below that: the price
+with entries and exits, each setup's confidence over time against the 60% fire line, an activity
+feed, the full decision log, and the exact state text sent to the model. It updates every 3
+seconds and has a **Stop new risk** button that creates the `KILL` file.
+
+The dashboard only reads the journal. It listens on `127.0.0.1` only, and the stop/resume button
+needs a token that is embedded in the page, so other websites cannot press it. To watch decisions
+more often, run the agent with `--granularity 60` and its own `--run-dir`: setup horizons are
+counted in candles, so a shorter candle also shortens every horizon.
 
 ## How a candle is handled
 
@@ -133,8 +154,9 @@ looks profitable.
 
 ```
 tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
-              loop, journal, review, data (Coinbase + CSV), synth, cli
-tests/        one test file per module (88 tests)
+              loop, journal, review, data (Coinbase, Kraken, CSV), synth, cli,
+              dashboard (.py server + .html page)
+tests/        one test file per module (93 tests)
 config/       agent.json (limits), setups.json (finalists), calibration.json (after approval)
 research/     dated market research behind the setups
 docs/SPEC.md  spec, architecture, build plan, live gate

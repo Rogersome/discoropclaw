@@ -4,6 +4,7 @@
     python -m tradeagent replay --candles data/btc_1m.csv --run-dir runs/btc
     python -m tradeagent paper --product BTC-USD --run-dir runs/paper
     python -m tradeagent paper --product BTC-USD --exchange kraken --run-dir runs/paper
+    python -m tradeagent ui --run-dir runs/paper --exchange kraken
     python -m tradeagent review --run-dir runs/paper
     python -m tradeagent approve --proposal runs/paper/review/proposal-2026-12-06.json --note "looks right"
     python -m tradeagent reset-kill --run-dir runs/paper --note "reviewed drawdown, resuming"
@@ -11,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import json
 import sys
@@ -67,6 +69,8 @@ def save_risk(risk: RiskLayer, run_dir: Path) -> None:
 
 def build_agent(args, symbol: str) -> Agent:
     cfg = AgentConfig.load(args.config)
+    if getattr(args, "granularity", None):
+        cfg = dataclasses.replace(cfg, granularity_s=args.granularity)
     setups = load_setups(args.setups)
     run_dir = Path(args.run_dir)
     if cfg.decider.kind == "jev":
@@ -142,6 +146,30 @@ def cmd_paper(args) -> int:
         print(json.dumps(rec, default=str))
         if args.max_candles and agent.candle_index >= args.max_candles:
             return 0
+
+
+def cmd_ui(args) -> int:
+    from .dashboard import DashboardData, Ticker, serve
+    from .data import FEEDS
+
+    cfg = AgentConfig.load(args.config)
+    run_dir = Path(args.run_dir)
+    steps = run_dir / "journal" / "steps.jsonl"
+    if args.granularity:
+        cfg = dataclasses.replace(cfg, granularity_s=args.granularity)
+    elif steps.exists():  # follow whatever candle size the agent in this run directory uses
+        from .dashboard import tail_jsonl
+
+        last = tail_jsonl(steps, 1)
+        if last and last[0].get("granularity_s"):
+            cfg = dataclasses.replace(cfg, granularity_s=int(last[0]["granularity_s"]))
+    ticker = None
+    if args.exchange != "none":
+        ticker = Ticker(FEEDS[args.exchange](args.product, 60 if args.exchange == "coinbase" else 900))
+    data = DashboardData(run_dir, cfg, load_setups(args.setups), args.product,
+                         None if args.exchange == "none" else args.exchange.capitalize(), ticker)
+    serve(data, args.port, not args.no_browser)
+    return 0
 
 
 def cmd_review(args) -> int:
@@ -228,7 +256,22 @@ def main(argv=None) -> int:
     pp.add_argument("--exchange", choices=["coinbase", "kraken"], default="coinbase",
                     help="public market data source (no account or key needed)")
     pp.add_argument("--max-candles", type=int, default=0)
+    pp.add_argument("--granularity", type=int, choices=[60, 300, 900, 1800, 3600],
+                    help="candle size in seconds (default from config: 900). Setup horizons are in "
+                         "candles, so a smaller size also shortens every horizon; use its own --run-dir")
     pp.set_defaults(fn=cmd_paper)
+
+    ui = sub.add_parser("ui", help="live dashboard in your browser")
+    ui.add_argument("--run-dir", default="runs/paper")
+    ui.add_argument("--config", default=str(ROOT / "config" / "agent.json"))
+    ui.add_argument("--setups", default=str(ROOT / "config" / "setups.json"))
+    ui.add_argument("--product", default="BTC-USD")
+    ui.add_argument("--exchange", choices=["none", "coinbase", "kraken"], default="none",
+                    help="show a live price from this exchange (display only)")
+    ui.add_argument("--granularity", type=int, default=0, help="override; normally read from the run")
+    ui.add_argument("--port", type=int, default=8765)
+    ui.add_argument("--no-browser", action="store_true")
+    ui.set_defaults(fn=cmd_ui)
 
     rv = sub.add_parser("review")
     rv.add_argument("--run-dir", required=True)

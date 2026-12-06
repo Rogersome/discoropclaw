@@ -45,6 +45,7 @@ class Agent:
     bracket: Optional[Bracket] = None
     candle_index: int = 0
     last_exit_ts: Optional[int] = None
+    journaled_candle_ts: Optional[int] = None
 
     def __post_init__(self):
         self.setups = [s for s in self.setups if s.enabled and s.symbol == self.symbol]
@@ -116,6 +117,33 @@ class Agent:
     # ------------------------------------------------------------------ main step
     def on_candle(self, now: int, candles: Sequence[Candle], book: Optional[BookSnapshot] = None,
                   trades: Sequence[Trade] = ()) -> dict:
+        """One decision cycle. Every cycle is also journaled as a "steps" record for the dashboard."""
+        rec = self._step(now, candles, book, trades)
+        pos = self.broker.position(self.symbol)
+        b = self.bracket
+        rec.update(
+            candle_index=self.candle_index,
+            position_qty=pos.qty,
+            position_avg_price=pos.avg_price,
+            bracket=None if b is None else {**asdict(b), "direction": b.direction.value},
+            kill_latched=self.broker.risk.kill_latched,
+            kill_reason=self.broker.risk.kill_reason,
+            kill_file=self.broker.risk.kill_file_present(),
+            granularity_s=self.cfg.granularity_s,
+        )
+        self.journal.write("steps", rec)
+        return rec
+
+    def _journal_new_candles(self, candles: Sequence[Candle], now: int) -> None:
+        for c in sorted((c for c in candles if c.ts_close <= now), key=lambda c: c.ts_close):
+            if self.journaled_candle_ts is None or c.ts_close > self.journaled_candle_ts:
+                self.journal.write("candles", {"ts_close": c.ts_close, "ts_open": c.ts_open, "open": c.open,
+                                               "high": c.high, "low": c.low, "close": c.close,
+                                               "volume": c.volume})
+                self.journaled_candle_ts = c.ts_close
+
+    def _step(self, now: int, candles: Sequence[Candle], book: Optional[BookSnapshot],
+              trades: Sequence[Trade]) -> dict:
         self.candle_index += 1
         rec: dict = {"t": now, "symbol": self.symbol}
         last_px = max((c for c in candles if c.ts_close <= now), key=lambda c: c.ts_close).close
@@ -134,8 +162,11 @@ class Agent:
         self.broker.risk.update(now, equity)
         age = int((now - snap.last_close_ts) // self.cfg.granularity_s)
         det_risk = self.broker.risk.state(equity, age)
-        rec.update(price=price, equity=equity, det_risk=det_risk.value, tokens=snap.approx_tokens())
-        self.journal.write("candles", {"ts_close": snap.last_close_ts, **_last_candle(candles, now)})
+        rec.update(price=price, equity=equity, det_risk=det_risk.value, tokens=snap.approx_tokens(),
+                   snapshot=snap.render(), last_close_ts=snap.last_close_ts,
+                   peak_equity=self.broker.risk.peak_equity,
+                   day_start_equity=self.broker.risk.day_start_equity)
+        self._journal_new_candles(candles, now)
 
         try:
             decisions = self.decider.decide(snap, self.setups)
@@ -220,8 +251,3 @@ class Agent:
                                  invalidation=setup.invalidation, snapshot_text=snap.render(),
                                  decision_json=d.model_dump_json(), proposal=proposal, reason=why)
 
-
-def _last_candle(candles: Sequence[Candle], now: int) -> dict:
-    c = max((c for c in candles if c.ts_close <= now), key=lambda c: c.ts_close)
-    return {"ts_open": c.ts_open, "open": c.open, "high": c.high, "low": c.low, "close": c.close,
-            "volume": c.volume}

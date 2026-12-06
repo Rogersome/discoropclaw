@@ -71,3 +71,12 @@ def test_kraken_errors_and_bad_interval():
         parse_kraken_ohlc({"error": ["EQuery:Unknown asset pair"], "result": {}}, 900)
     with pytest.raises(ValueError):
         KrakenFeed("BTC-USD", granularity_s=120)
+
+
+def test_tickers():
+    from tradeagent.data import parse_coinbase_ticker, parse_kraken_ticker
+
+    assert parse_coinbase_ticker({"trade_id": 1, "price": "44123.45", "size": "0.1"}) == 44123.45
+    k = {"error": [], "result": {"XXBTZUSD": {"a": ["44124.0", "1", "1.0"], "b": ["44123.0", "1", "1.0"],
+                                              "c": ["44123.5", "0.01"]}}}
+    assert parse_kraken_ticker(k) == 44123.5
