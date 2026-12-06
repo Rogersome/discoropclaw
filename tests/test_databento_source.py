@@ -10,6 +10,7 @@ dbn = pytest.importorskip("databento_dbn")
 
 from tradeagent.databento_source import (BudgetExceeded, DatabentoHistory, aggregate_minutes, bbo_rows,  # noqa: E402
                                          daily_from_rows, detect_splits, ohlcv_rows)
+from tradeagent.config import parse_utc  # noqa: E402
 from tradeagent.scanner import DailyBar, ny_ts  # noqa: E402
 
 PX = 1_000_000_000  # DBN fixed-point scale
@@ -85,8 +86,13 @@ class FakeClient:
         self.definitions = pd.DataFrame({"raw_symbol": ["SPY", "AAA", "OLD"], "cfi": ["CEOGEU", "ESVUFR", "ESVUFR"],
                                          "security_type": ["", "", ""], "exchange": ["ARCX", "XNAS", "XNYS"]})
         self.timeseries = NS(get_range=self._get_range)
-        self.metadata = NS(get_cost=self._get_cost, list_schemas=lambda ds: ["ohlcv-1d", "ohlcv-1m", "ohlcv-1h",
-                                                                            "bbo-1m", "definition"])
+        self.available_end = "2026-12-05T00:00:00+00:00"  # like EQUS.SUMMARY on a weekend: through Friday
+        self.metadata = NS(get_cost=self._get_cost, get_dataset_range=self._range,
+                           list_schemas=lambda ds: ["ohlcv-1d", "ohlcv-1m", "ohlcv-1h", "bbo-1m", "definition"])
+
+    def _range(self, dataset):
+        return {"start": "2026-01-01T00:00:00+00:00", "end": self.available_end,
+                "schema": {"ohlcv-1d": {"start": "2026-01-01T00:00:00+00:00", "end": self.available_end}}}
 
     def _get_cost(self, **p):
         self.cost_calls += 1
@@ -94,6 +100,8 @@ class FakeClient:
 
     def _get_range(self, **p):
         self.calls.append(p)
+        if parse_utc(p["end"]) > parse_utc(self.available_end):
+            raise RuntimeError("422 data_end_after_available_end")  # what Databento does
         if p["schema"] == "definition":
             return NS(to_df=lambda: self.definitions)
         return self.fixtures[p["schema"]]
@@ -171,4 +179,20 @@ def test_splits_fall_back_to_prices_and_check(tmp_path):
     p.sessions("2026-11-30", "2026-12-04")
     assert p.splits(["AAA"], "2026-11-30", "2026-12-04") == {}
     assert any("detected from prices" in n for n in p.notes)
-    assert all("all needed schemas available" in line for line in p.check())
+    lines = p.check()
+    assert all("all needed schemas available" in line for line in lines)
+    assert all("published through 2026-12-05T00:00:00Z" in line for line in lines)
+
+
+def test_requests_are_trimmed_to_the_published_range(tmp_path):
+    """Asking for data through Saturday must not fail: Databento has published only through Friday."""
+    c = FakeClient()
+    p = provider(tmp_path, client=c)
+    s = p.sessions("2026-11-30", "2026-12-05")  # 'yesterday' on a Sunday
+    assert [x.date for x in s][-1] == "2026-12-04"
+    daily_call = next(x for x in c.calls if x["schema"] == "ohlcv-1d")
+    assert daily_call["end"] == "2026-12-05T00:00:00Z"
+    p.day_data(["AAA"], "2026-12-04")  # Friday's 04:00-20:00 New York window ends after 00:00 UTC: trimmed
+    minute_call = next(x for x in c.calls if x["schema"] == "ohlcv-1m")
+    assert minute_call["end"] == "2026-12-05T00:00:00Z"
+    assert not any(path.name for path in (tmp_path / "cache" / "minute").glob("*.json.gz"))  # trimmed: not cached

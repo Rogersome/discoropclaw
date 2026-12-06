@@ -24,8 +24,9 @@ import os
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .config import parse_utc
 from .scanner import AssetInfo, DailyBar, NewsItem, Quote, ny_date, ny_minute, ny_ts
 from .state_engine import Candle
 from .universe import DayData, Session, to_day_data
@@ -142,6 +143,7 @@ class DatabentoHistory:
         self._daily_all: Optional[Dict[str, List[DailyBar]]] = None
         self._daily_window = None
         self._sessions: Dict[str, Session] = {}
+        self._ranges: Dict[tuple, Optional[int]] = {}
 
     # -- plumbing
     def _key(self, kind: str, params: dict) -> Path:
@@ -183,6 +185,24 @@ class DatabentoHistory:
     def _final(end_ts: float) -> bool:
         return end_ts < time.time() - 6 * 3600
 
+    def available_end(self, dataset: str, schema: str) -> Optional[int]:
+        """Exclusive end (unix s) of what the dataset has published for a schema, or None."""
+        key = (dataset, schema)
+        if key not in self._ranges:
+            try:
+                r = self.client.metadata.get_dataset_range(dataset)
+                end = ((r.get("schema") or {}).get(schema) or {}).get("end") or r.get("end")
+                self._ranges[key] = parse_utc(str(end)) if end else None
+            except Exception as e:
+                self.notes.append(f"available range of {dataset} unknown ({type(e).__name__})")
+                self._ranges[key] = None
+        return self._ranges[key]
+
+    def _clamp(self, dataset: str, schema: str, end_ts: int) -> Tuple[int, bool]:
+        """Trim a request's end to what the dataset has published. Returns (end, trimmed)."""
+        a = self.available_end(dataset, schema)
+        return (a, True) if a is not None and end_ts > a else (end_ts, False)
+
     @staticmethod
     def _iso(ts: float) -> str:
         return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -196,10 +216,10 @@ class DatabentoHistory:
     def _load_daily(self, start: str, end: str) -> Dict[str, List[DailyBar]]:
         if self._daily_all is not None and self._daily_window == (start, end):
             return self._daily_all
-        end_excl = (dt.date.fromisoformat(end) + dt.timedelta(days=1)).isoformat()
+        end_ts, trimmed = self._clamp(self.daily_dataset, "ohlcv-1d", parse_utc(f"{end}T00:00:00Z") + 86400)
         params = dict(dataset=self.daily_dataset, schema="ohlcv-1d", symbols="ALL_SYMBOLS", stype_in="raw_symbol",
-                      start=start, end=end_excl)
-        rows = self._fetch("daily", params, ohlcv_rows, keep=self._final(ny_ts(end, "20:00")))
+                      start=start, end=self._iso(end_ts))
+        rows = self._fetch("daily", params, ohlcv_rows, keep=self._final(ny_ts(end, "20:00")) and not trimmed)
         self._daily_all = daily_from_rows(rows)
         self._daily_window = (start, end)
         return self._daily_all
@@ -220,11 +240,12 @@ class DatabentoHistory:
         between 13:00 and 16:00 compared with the morning."""
         if not dates:
             return {}
+        end_ts, trimmed = self._clamp(self.intraday_dataset, "ohlcv-1h", ny_ts(dates[-1], "20:00"))
         params = dict(dataset=self.intraday_dataset, schema="ohlcv-1h", symbols=[self.reference_symbol],
-                      stype_in="raw_symbol", start=self._iso(ny_ts(dates[0], "04:00")),
-                      end=self._iso(ny_ts(dates[-1], "20:00")))
+                      stype_in="raw_symbol", start=self._iso(ny_ts(dates[0], "04:00")), end=self._iso(end_ts))
         try:
-            rows = self._fetch("hourly_ref", params, ohlcv_rows, keep=self._final(ny_ts(dates[-1], "20:00")))
+            rows = self._fetch("hourly_ref", params, ohlcv_rows,
+                               keep=self._final(ny_ts(dates[-1], "20:00")) and not trimmed)
         except BudgetExceeded:
             raise
         except Exception as e:  # not fatal: assume normal closes, and say so
@@ -250,11 +271,12 @@ class DatabentoHistory:
         snaps = sorted({dates[i] for i in range(0, len(dates), 20)} | ({last} if last else set()))
         info: Dict[str, list] = {}
         for d in snaps:
+            d_end, trimmed = self._clamp(self.intraday_dataset, "definition", parse_utc(f"{d}T00:00:00Z") + 86400)
             params = dict(dataset=self.intraday_dataset, schema="definition", symbols="ALL_SYMBOLS",
-                          stype_in="raw_symbol", start=d, end=(dt.date.fromisoformat(d) + dt.timedelta(days=1)).isoformat())
+                          stype_in="raw_symbol", start=d, end=self._iso(d_end))
             try:
                 for sym, cfi, stype, exch in self._fetch("definitions", params, definition_rows,
-                                                         keep=self._final(ny_ts(d, "20:00"))):
+                                                         keep=self._final(ny_ts(d, "20:00")) and not trimmed):
                     info.setdefault(sym, [cfi or "", stype or "", exch or ""])
             except BudgetExceeded:
                 raise
@@ -277,12 +299,13 @@ class DatabentoHistory:
     # -- intraday
     def day_data(self, symbols: Sequence[str], date: str) -> Dict[str, DayData]:
         session = self._sessions.get(date) or Session(date)
-        t0, t1 = ny_ts(date, "04:00"), ny_ts(date, "20:00")
+        t0 = ny_ts(date, "04:00")
+        t1, trimmed = self._clamp(self.intraday_dataset, "ohlcv-1m", ny_ts(date, "20:00"))
         out: Dict[str, DayData] = {}
         for chunk in self._chunks(symbols):
             params = dict(dataset=self.intraday_dataset, schema="ohlcv-1m", symbols=chunk, stype_in="raw_symbol",
                           start=self._iso(t0), end=self._iso(t1))
-            rows = self._fetch("minute", params, ohlcv_rows, keep=self._final(t1))
+            rows = self._fetch("minute", params, ohlcv_rows, keep=self._final(t1) and not trimmed)
             bars = aggregate_minutes(rows, self.bar_minutes)
             for sym in chunk:
                 out[sym] = to_day_data(bars.get(sym, []), date, self.bar_minutes, session)
@@ -292,7 +315,8 @@ class DatabentoHistory:
         """Estimated cost of every intraday download the backtest plans (cached ones excluded)."""
         total = 0.0
         for date, syms in sorted(need.items()):
-            t0, t1 = ny_ts(date, "04:00"), ny_ts(date, "20:00")
+            t0 = ny_ts(date, "04:00")
+            t1, _ = self._clamp(self.intraday_dataset, "ohlcv-1m", ny_ts(date, "20:00"))
             for chunk in self._chunks(syms):
                 params = dict(dataset=self.intraday_dataset, schema="ohlcv-1m", symbols=chunk, stype_in="raw_symbol",
                               start=self._iso(t0), end=self._iso(t1))
@@ -302,9 +326,10 @@ class DatabentoHistory:
 
     def quotes_before(self, symbols: Sequence[str], ts: int) -> Dict[str, Optional[Quote]]:
         """Latest top-of-book (sampled each minute) strictly before `ts`, for several symbols at once."""
+        end_ts, trimmed = self._clamp(self.intraday_dataset, "bbo-1m", ts)
         params = dict(dataset=self.intraday_dataset, schema="bbo-1m", symbols=sorted(set(symbols)),
-                      stype_in="raw_symbol", start=self._iso(ts - 30 * 60), end=self._iso(ts))
-        rows = self._fetch("bbo", params, bbo_rows, keep=self._final(ts))
+                      stype_in="raw_symbol", start=self._iso(ts - 30 * 60), end=self._iso(end_ts))
+        rows = self._fetch("bbo", params, bbo_rows, keep=self._final(ts) and not trimmed)
         best: Dict[str, Quote] = {}
         for sym, t, bid, ask in rows:
             if t < ts and bid and ask and not (math.isnan(bid) or math.isnan(ask)) and ask > bid:
@@ -355,7 +380,11 @@ class DatabentoHistory:
             try:
                 have = set(self.client.metadata.list_schemas(ds))
                 missing = [x for x in schemas if x not in have]
-                lines.append(f"{ds}: " + ("all needed schemas available" if not missing else f"MISSING {missing}"))
+                line = f"{ds}: " + ("all needed schemas available" if not missing else f"MISSING {missing}")
+                end = self.available_end(ds, schemas[0])
+                if end is not None:  # a request ending later is refused (HTTP 422); requests are trimmed to this
+                    line += f"; published through {self._iso(end)}"
+                lines.append(line)
             except Exception as e:
                 lines.append(f"{ds}: cannot list schemas ({type(e).__name__}: {e})")
         return lines
