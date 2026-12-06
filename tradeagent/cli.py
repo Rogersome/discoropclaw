@@ -212,8 +212,13 @@ def preflight_decision(agent: Agent, feed, product: str) -> bool:
 
     now = int(time.time())
     candles = feed.candles()
+    try:  # same inputs as a real candle, so the test sees what the loop will see
+        book, trades = feed.book(), feed.trades()
+    except Exception as e:
+        print(f"(order book / trades unavailable for the test: {e})")
+        book, trades = None, ()
     last = max((c for c in candles if c.ts_close <= now), key=lambda c: c.ts_close)
-    snap = build_snapshot(now, product, candles, agent._portfolio(last.close),
+    snap = build_snapshot(now, product, candles, agent._portfolio(last.close), book, trades,
                           granularity_s=agent.cfg.granularity_s)
     print(f"Test decision with {agent.decider.name} (one paid call)...", flush=True)
     try:
