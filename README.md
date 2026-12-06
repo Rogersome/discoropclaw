@@ -32,6 +32,12 @@ python -m tradeagent paper --product BTC-USD --run-dir runs/paper
 The paper loop wakes 2 seconds after each candle closes (15-minute candles by default), so leave it
 running under `tmux`, `systemd` or similar. Run `review` once a day.
 
+**`CERTIFICATE_VERIFY_FAILED` / "self-signed certificate"?** Antivirus HTTPS scanning, a work VPN or
+a proxy is re-signing HTTPS traffic. `pip install -r requirements.txt` installs `truststore`, which
+makes the agent verify against your operating system's certificate store (the one your browser
+uses). Check in a browser that the certificate's issuer is something you recognise. Never turn
+verification off.
+
 ## How a candle is handled
 
 1. **Snapshot** (`state_engine.py`): candles, order book and trades become one compact line of

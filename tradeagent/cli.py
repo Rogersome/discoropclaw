@@ -117,6 +117,15 @@ def cmd_paper(args) -> int:
         return 2
     feed = CoinbaseFeed(args.product, agent.cfg.granularity_s)
     g = agent.cfg.granularity_s
+    # Fail fast: check the data feed now rather than after the first candle closes.
+    try:
+        n = len(feed.candles())
+    except Exception as e:
+        print(f"Cannot reach Coinbase: {e}", file=sys.stderr)
+        if "CERTIFICATE_VERIFY_FAILED" in str(e):
+            print(SSL_HINT, file=sys.stderr)
+        return 1
+    print(f"Coinbase OK: {n} candles received.")
     print(f"Paper trading {args.product} every {g}s. Create {Path(args.run_dir) / 'KILL'} to stop adding risk.")
     while True:
         now = time.time()
@@ -168,7 +177,31 @@ def cmd_reset_kill(args) -> int:
     return 0
 
 
+SSL_HINT = """\
+Something between this machine and the internet (antivirus HTTPS scanning, a work VPN or a proxy)
+is re-signing HTTPS traffic with a certificate Python does not trust.
+  1. Check who issued it: open https://api.exchange.coinbase.com/products/BTC-USD/ticker in a browser
+     and look at the certificate's issuer. Continue only if it is your antivirus, employer or VPN.
+  2. Make sure 'truststore' is installed (pip install -r requirements.txt) so Python uses the
+     operating system's certificate store, which already trusts that issuer.
+Do not disable certificate verification."""
+
+
+def use_system_certificates() -> None:
+    """Verify TLS against the OS certificate store (Windows, macOS, Linux) when truststore is installed.
+
+    This keeps verification on while trusting the same roots as the browser, which matters on
+    machines where antivirus or a corporate proxy inspects HTTPS.
+    """
+    try:
+        import truststore
+    except ImportError:
+        return
+    truststore.inject_into_ssl()
+
+
 def main(argv=None) -> int:
+    use_system_certificates()
     p = argparse.ArgumentParser(prog="tradeagent")
     sub = p.add_subparsers(dest="cmd", required=True)
 
