@@ -1,68 +1,145 @@
-# BTC RSI Signal Bot
+# discoropclaw
 
-A small script that checks the current Bitcoin price, computes the 14-period RSI from 1-minute candles, generates a simple BUY / SELL / HOLD signal, and posts a formatted alert to a Discord channel via webhook.
+Two things live here:
 
-## What it does
+1. **`tradeagent/`**: a two-speed crypto trading agent. Slow research and nightly review
+   (Claude Opus 5.5) sit on top of a fast typed decision model scored on every candle (TypeSafe
+   Jev, or an offline heuristic). A gate in code decides when to fire, and a hard risk layer in
+   code has the last word on every order. **Paper trading only.**
+2. **`bot.py`**: the original BTC RSI signal script that posts to Discord (described at the end).
 
-1. Fetches the current BTC-USD spot price from Coinbase.
-2. Fetches the last 100 one-minute candles from Coinbase Exchange.
-3. Calculates RSI(14) on the candle close prices using the `ta` library.
-4. Generates a signal:
-   - **RSI < 30** → 🟢 BUY
-   - **RSI > 70** → 🔴 SELL
-   - otherwise → 🟡 HOLD
-5. Prints the result and sends it to a Discord channel via webhook.
+| Read this | For |
+|---|---|
+| [`docs/SPEC.md`](docs/SPEC.md) | Spec, architecture, build plan, and the "live gate" checklist before real money |
+| [`research/2026-12-06-market-research.md`](research/2026-12-06-market-research.md) | Current regime (crisis), finalists with theses, catalysts, bear cases and invalidations, all with dated sources |
+| [`config/setups.json`](config/setups.json) | The finalists compiled into setups the live agent scores |
+| [`config/agent.json`](config/agent.json) | Every threshold: gate, risk limits, costs, escalation, decider |
 
-## Requirements
+## Quick start
 
-- Python 3.8+
-- Packages:
-  ```bash
-  pip install requests pandas ta
-  ```
+```bash
+pip install -r requirements.txt
+python -m pytest -q                                   # 84 tests, offline
 
-## Setup
+# End-to-end on synthetic data (plumbing only; says nothing about edge)
+python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
+python -m tradeagent review --run-dir runs/demo       # writes runs/demo/review/*.md and a proposal
 
-1. Create a Discord webhook in the channel you want alerts posted to:
-   `Channel Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL`
-2. Run the script. You'll be prompted to paste the webhook URL (input is hidden via `getpass`, so it won't be echoed to the terminal or saved to disk):
-   ```bash
-   python rsi_signal_bot.py
-   ```
-
-## Usage
-
-Running the script performs a single check-and-alert cycle (`run_cycle()`). To run it continuously (e.g., every minute), wrap the call in a loop or schedule it with cron / a task scheduler:
-
-```python
-while True:
-    run_cycle()
-    time.sleep(60)
+# Paper trade on live Coinbase public data (no exchange key needed)
+python -m tradeagent paper --product BTC-USD --run-dir runs/paper
 ```
 
-## Sample Discord output
+The paper loop wakes 2 seconds after each candle closes (15-minute candles by default), so leave it
+running under `tmux`, `systemd` or similar. Run `review` once a day.
+
+## How a candle is handled
+
+1. **Snapshot** (`state_engine.py`): candles, order book and trades become one compact line of
+   well under 100 tokens by a conservative estimate (limit 400). Only data timestamped at or before the decision time is used;
+   a test checks that adding future data never changes a snapshot.
+2. **Decide** (`decider.py`): one call scores every setup: `regime`, `direction`, `toxic_flow`,
+   `setup_quality` (0-3), `risk_state`, with a probability for each option. The direction
+   probability means "which of ±k·σ is hit first within the horizon", so it can be scored later.
+3. **Gate** (`policy.py`): fire only if quality ≥ 2, calibrated direction probability > 0.60,
+   risk state `safe` (the worse of the model's and the code's view), no toxic flow, and a positive
+   Kelly size after fees and slippage. Size = quarter Kelly, capped by the risk layer.
+4. **Escalate** (`escalation.py`): in a crisis regime, or when confidence in an open position
+   drops below 0.60, Claude Opus 5.5 reviews it and can approve, shrink or veto. It can never add
+   size. Any failure counts as a veto for entries and a hold for open positions.
+5. **Risk** (`risk.py`): 15% max drawdown (latching kill switch), 20% max position, 50% max
+   gross, 3% max daily loss, a `KILL` file, and a stale-data check. Closing orders are always
+   allowed.
+6. **Journal** (`journal.py`): every decision, escalation, fill, trade and candle is saved as JSONL
+   under `<run-dir>/journal/`.
+
+## Turning on the real models
+
+**Claude Opus 5.5 (escalation).** Run `ant auth login`, or set `ANTHROPIC_API_KEY`. Escalations
+use `claude-opus-5-5` with structured JSON output and server-side refusal fallback. They are rate
+limited (`escalation.cooldown_candles`, `escalation.max_per_day`). Without credentials every
+escalation fails safe: no crisis-regime entries.
+
+**TypeSafe Jev (reflex).** Set `"decider": {"kind": "jev"}` in `config/agent.json`, and set
+`TYPESAFE_API_KEY` with a key from the TypeSafe console. **The request and response format in
+`decider.py` (`build_request`, `parse_answers`) is unverified:** the TypeSafe API was not
+reachable from the build environment, so it follows third-party write-ups. Check it against the
+official docs first. Only those two functions should need to change. Any error means no new risk
+on that candle.
+
+## Operator controls
+
+| To | Do |
+|---|---|
+| Stop adding risk now | `touch <run-dir>/KILL` (delete it to resume) |
+| Resume after the drawdown kill switch | `python -m tradeagent reset-kill --run-dir <run-dir> --note "why"` |
+| Install a calibration the review proposed | `python -m tradeagent approve --proposal <file> --note "why"`, then restart |
+| Change limits | Edit `config/agent.json`; unknown keys are rejected; Kelly multiplier above 0.25 is rejected |
+
+Nothing changes the live configuration without one of these steps. The nightly review proposes
+changes; it does not apply them.
+
+## What could I be wrong about?
+
+Ranked by how much each one could hurt. The design aims for a system that survives over one that
+looks profitable.
+
+1. **There is no demonstrated edge.** The offline heuristic has none: on 7,892 resolved synthetic
+   decisions its Brier skill against the base rates was −0.004 and +0.010. Jev's edge is untested
+   because its API was unreachable. The speed and calibration claims in the original brief
+   ("81 ms", "calibrated probability") are the vendor's, unverified here; TypeSafe's own material
+   reportedly says about 100 ms. Treat every number as unproven until 30 days of paper trading
+   beat the base rates (see the live gate in `docs/SPEC.md`).
+2. **Probabilities are uncalibrated at the start, and they drive sizing.** The calibrator starts as
+   the identity map and needs 200+ resolved decisions before the review will fit one. Until then,
+   overconfidence goes straight into Kelly. Mitigation: quarter Kelly plus the 20% cap. Consider
+   setting `kelly_multiplier` to 0.1 for the first weeks.
+3. **Kelly is not really what sizes trades.** With brackets of one or two σ, quarter Kelly asks
+   for something like 25× leverage, so the 20% position cap almost always binds. The tests caught
+   that this made an Opus "reduce" useless, which is now fixed by applying the cap first, but it
+   means the cap, not Kelly, is your real risk dial.
+4. **Slippage is modelled as 2 bps.** In a liquidation cascade it can be ten times that. A market
+   order's real cost in a crisis is the biggest gap between paper and live results.
+5. **The catalysts may already be priced in.** A Dec 9 hike is ~85-94% priced. "Buy record-low
+   sentiment" is a widely reported, crowded idea. The long setup's edge, if any, has to come from
+   the timing of when forced selling ends, not from the headline.
+6. **Value accrual is weak in both live setups.** BTC has no cash flows, so both BTC setups are
+   about flows and positioning. HYPE has real buybacks, but sources disagree on whether they
+   cover the unlocks.
+7. **The research has data gaps.** No December stablecoin, funding or open-interest readings; ETF
+   flows for only one December day; conflicting ETH figures. See the table in the research note.
+8. **The labels in the review favour stops.** When one candle touches both barriers, the
+   backtest assumes the stop hit first and the review marks the decision ambiguous. That is
+   conservative, but it is still a bias.
+9. **The nightly loop can overfit.** One day of data is not enough to recalibrate. That is why the
+   review needs 200 resolved decisions and an operator approval before anything is installed.
+10. **AgenKit was not used.** The brief asked for the build to go through agenkit.xyz. The site
+    did not resolve and its identity could not be confirmed, so nothing was installed from it. The
+    six-phase discipline it describes was followed by hand in `docs/SPEC.md`.
+
+## Layout
 
 ```
-🚀 AI Trading Signal
-Asset: BTC-USD
-Price: $67,432.10
-RSI: 28.4
-Signal: 🟢 BUY
-Confidence: 80%
-Time: 2026-07-11 14:32:05 UTC
+tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
+              loop, journal, review, data (Coinbase + CSV), synth, cli
+tests/        one test file per module (84 tests)
+config/       agent.json (limits), setups.json (finalists), calibration.json (after approval)
+research/     dated market research behind the setups
+docs/SPEC.md  spec, architecture, build plan, live gate
+bot.py        legacy RSI → Discord alert script
 ```
 
-## Notes & limitations
+---
 
-- **Data sources**: uses Coinbase's public REST endpoints (no API key required). These are unauthenticated and rate-limited, and the endpoints/response formats could change without notice.
-- **RSI-only signal**: the BUY/SELL logic is a bare RSI threshold crossover. It does not account for trend, volume, volatility, or risk management, and is not a trading strategy on its own.
-- **Fixed confidence score**: the 80%/50% "confidence" values are hardcoded, not statistically derived.
-- **Not financial advice**: this tool is for informational/educational purposes. It does not place trades — it only sends alerts.
-- **Error handling**: network failures or malformed API responses are caught and logged; the cycle is skipped rather than crashing.
+## Legacy: BTC RSI signal bot (`bot.py`)
 
-## Possible extensions
+Checks the BTC-USD spot price on Coinbase, computes RSI(14) on 1-minute candles, and posts BUY
+(RSI < 30), SELL (RSI > 70) or HOLD to a Discord webhook. It prompts for the webhook URL with
+`getpass`, so the URL is not echoed or saved.
 
-- Add more indicators (MACD, moving averages, volume) to reduce false signals.
-- Persist historical signals to a file or database for backtesting.
-- Support multiple symbols.
-- Add retry/backoff logic for API requests.
+```bash
+pip install requests pandas ta
+python bot.py
+```
+
+Limitations: the signal is a bare RSI threshold, the "confidence" values are hardcoded, it does
+not place trades, and it runs a single cycle per invocation. It is informational only.

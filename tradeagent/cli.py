@@ -1,0 +1,213 @@
+"""Command line: replay, paper, review, approve, reset-kill.
+
+    python -m tradeagent replay --synthetic 3000 --run-dir runs/demo
+    python -m tradeagent replay --candles data/btc_1m.csv --run-dir runs/btc
+    python -m tradeagent paper --product BTC-USD --run-dir runs/paper
+    python -m tradeagent review --run-dir runs/paper
+    python -m tradeagent approve --proposal runs/paper/review/proposal-2026-12-06.json --note "looks right"
+    python -m tradeagent reset-kill --run-dir runs/paper --note "reviewed drawdown, resuming"
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+import time
+from pathlib import Path
+
+from .broker import PaperBroker
+from .config import AgentConfig
+from .decider import HeuristicDecider, JevDecider
+from .escalation import Escalator, OpusBrain
+from .journal import Journal
+from .loop import Agent
+from .policy import Calibrator
+from .review import run_review, write_review
+from .risk import RiskGuardedBroker, RiskLayer
+from .schema import load_setups
+from .state_engine import LONG_WIN
+
+ROOT = Path(__file__).resolve().parent.parent
+CALIBRATION_FILE = ROOT / "config" / "calibration.json"
+
+
+def load_calibrator() -> Calibrator:
+    if CALIBRATION_FILE.exists():
+        knots = json.loads(CALIBRATION_FILE.read_text())["knots"]
+        return Calibrator(tuple(tuple(k) for k in knots))
+    return Calibrator()
+
+
+def risk_state_path(run_dir: Path) -> Path:
+    return run_dir / "risk_state.json"
+
+
+def load_risk(cfg: AgentConfig, run_dir: Path) -> RiskLayer:
+    risk = RiskLayer(cfg.risk, run_dir)
+    p = risk_state_path(run_dir)
+    if p.exists():
+        s = json.loads(p.read_text())
+        risk.peak_equity = s["peak_equity"]
+        risk.day = s["day"]
+        risk.day_start_equity = s["day_start_equity"]
+        risk.kill_latched = s["kill_latched"]
+        risk.kill_reason = s["kill_reason"]
+    return risk
+
+
+def save_risk(risk: RiskLayer, run_dir: Path) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    risk_state_path(run_dir).write_text(json.dumps({
+        "peak_equity": risk.peak_equity, "day": risk.day, "day_start_equity": risk.day_start_equity,
+        "kill_latched": risk.kill_latched, "kill_reason": risk.kill_reason,
+    }, indent=2))
+
+
+def build_agent(args, symbol: str) -> Agent:
+    cfg = AgentConfig.load(args.config)
+    setups = load_setups(args.setups)
+    run_dir = Path(args.run_dir)
+    if cfg.decider.kind == "jev":
+        decider = JevDecider(cfg.decider.jev_url, cfg.decider.jev_model, cfg.decider.timeout_s)
+    else:
+        decider = HeuristicDecider()
+    brain = None
+    if cfg.escalation.enabled and not args.no_brain:
+        brain = OpusBrain(cfg.escalation.model, cfg.escalation.timeout_s)
+    risk = load_risk(cfg, run_dir)
+    broker = RiskGuardedBroker(PaperBroker(cash=args.cash, costs=cfg.costs), risk)
+    return Agent(cfg, symbol, setups, decider, broker,
+                 Escalator(brain, cfg.escalation.cooldown_candles, cfg.escalation.max_per_day),
+                 Journal(run_dir / "journal"), load_calibrator())
+
+
+def cmd_replay(args) -> int:
+    from .data import read_candles_csv
+    from .synth import synthetic_candles
+
+    agent = build_agent(args, args.symbol)
+    g = agent.cfg.granularity_s
+    if args.synthetic:
+        candles = synthetic_candles(args.synthetic, granularity_s=g)
+        print("Synthetic data: this exercises the plumbing and says nothing about edge.")
+    else:
+        candles = read_candles_csv(args.candles, g)
+    if not agent.setups:
+        print(f"No enabled setups for {args.symbol} in {args.setups}", file=sys.stderr)
+        return 2
+    window = LONG_WIN + 5
+    for i in range(len(candles)):
+        agent.on_candle(candles[i].ts_close, candles[max(0, i - window):i + 1])
+    b = agent.broker.broker
+    eq = b.equity({args.symbol: candles[-1].close})
+    save_risk(agent.broker.risk, Path(args.run_dir))
+    print(f"candles={len(candles)} fills={len(b.fills)} fees={b.fees_paid:.2f} "
+          f"equity={eq:.2f} ({eq / args.cash - 1:+.2%}) rejected_orders={len(agent.broker.rejected)} "
+          f"kill={agent.broker.risk.kill_latched}")
+    return 0
+
+
+def cmd_paper(args) -> int:
+    from .data import CoinbaseFeed
+
+    agent = build_agent(args, args.product)
+    if not agent.setups:
+        print(f"No enabled setups for {args.product}", file=sys.stderr)
+        return 2
+    feed = CoinbaseFeed(args.product, agent.cfg.granularity_s)
+    g = agent.cfg.granularity_s
+    print(f"Paper trading {args.product} every {g}s. Create {Path(args.run_dir) / 'KILL'} to stop adding risk.")
+    while True:
+        now = time.time()
+        time.sleep(g - (now % g) + 2)  # 2s after the candle closes, to let the exchange publish it
+        try:
+            candles, book, trades = feed.candles(), feed.book(), feed.trades()
+        except Exception as e:  # network: skip the candle, barriers are re-checked next time
+            print(f"data error: {e}", file=sys.stderr)
+            continue
+        rec = agent.on_candle(int(time.time()), candles, book, trades)
+        save_risk(agent.broker.risk, Path(args.run_dir))
+        print(json.dumps(rec, default=str))
+        if args.max_candles and agent.candle_index >= args.max_candles:
+            return 0
+
+
+def cmd_review(args) -> int:
+    run_dir = Path(args.run_dir)
+    result = run_review(Journal(run_dir / "journal"), args.min_resolved)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    md, prop = write_review(result, run_dir / "review", stamp)
+    print(f"wrote {md}\nwrote {prop}")
+    return 0
+
+
+def cmd_approve(args) -> int:
+    proposal = json.loads(Path(args.proposal).read_text())
+    knots = proposal.get("calibrator_knots")
+    if not knots:
+        print("Proposal has no calibrator to install.", file=sys.stderr)
+        return 1
+    Calibrator(tuple(tuple(k) for k in knots))  # validates
+    CALIBRATION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CALIBRATION_FILE.write_text(json.dumps({
+        "knots": knots, "approved_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "note": args.note, "source": str(args.proposal),
+    }, indent=2))
+    print(f"Installed calibrator into {CALIBRATION_FILE}. Restart the agent to use it.")
+    return 0
+
+
+def cmd_reset_kill(args) -> int:
+    run_dir = Path(args.run_dir)
+    risk = load_risk(AgentConfig.load(args.config), run_dir)
+    risk.reset_kill_switch(args.note)
+    risk.peak_equity = 0.0  # restart the drawdown clock from the next mark
+    save_risk(risk, run_dir)
+    print(f"Kill switch reset with note: {args.note!r}. The KILL file, if present, still blocks new risk.")
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="tradeagent")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp, run_dir_default):
+        sp.add_argument("--config", default=str(ROOT / "config" / "agent.json"))
+        sp.add_argument("--setups", default=str(ROOT / "config" / "setups.json"))
+        sp.add_argument("--run-dir", default=run_dir_default)
+        sp.add_argument("--cash", type=float, default=10_000.0)
+        sp.add_argument("--no-brain", action="store_true", help="disable Opus escalation (fail-safe veto)")
+
+    r = sub.add_parser("replay")
+    common(r, "runs/replay")
+    src = r.add_mutually_exclusive_group(required=True)
+    src.add_argument("--candles")
+    src.add_argument("--synthetic", type=int)
+    r.add_argument("--symbol", default="BTC-USD")
+    r.set_defaults(fn=cmd_replay)
+
+    pp = sub.add_parser("paper")
+    common(pp, "runs/paper")
+    pp.add_argument("--product", default="BTC-USD")
+    pp.add_argument("--max-candles", type=int, default=0)
+    pp.set_defaults(fn=cmd_paper)
+
+    rv = sub.add_parser("review")
+    rv.add_argument("--run-dir", required=True)
+    rv.add_argument("--min-resolved", type=int, default=200)
+    rv.set_defaults(fn=cmd_review)
+
+    ap = sub.add_parser("approve")
+    ap.add_argument("--proposal", required=True)
+    ap.add_argument("--note", required=True)
+    ap.set_defaults(fn=cmd_approve)
+
+    rk = sub.add_parser("reset-kill")
+    rk.add_argument("--run-dir", required=True)
+    rk.add_argument("--config", default=str(ROOT / "config" / "agent.json"))
+    rk.add_argument("--note", required=True)
+    rk.set_defaults(fn=cmd_reset_kill)
+
+    args = p.parse_args(argv)
+    return args.fn(args)

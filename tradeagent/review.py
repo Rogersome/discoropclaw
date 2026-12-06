@@ -1,0 +1,230 @@
+"""Nightly review: label every past decision, score calibration, look at fills and misses,
+and write a proposal. Nothing here changes the running config; the operator approves proposals.
+"""
+from __future__ import annotations
+
+import json
+import math
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from .journal import Journal
+
+CLASSES = ("long", "short", "neutral")
+
+
+# ------------------------------------------------------------------ labelling
+def label_decision(t: int, price: float, sig1: float, horizon: int, barrier_k: float,
+                   candles: Sequence[dict]) -> Optional[str]:
+    """Triple-barrier outcome for a decision made at the close of the candle ending at t.
+
+    Returns long / short / neutral, "ambiguous" if both barriers fall inside one candle, or None
+    if there are not yet `horizon` candles after t.
+    """
+    if not (sig1 > 0 and price > 0):
+        return None
+    b = barrier_k * sig1 * math.sqrt(horizon)
+    up, dn = price * math.exp(b), price * math.exp(-b)
+    future = sorted((c for c in candles if c["ts_open"] >= t), key=lambda c: c["ts_open"])[:horizon]
+    if len(future) < horizon:
+        return None
+    for c in future:
+        hit_up, hit_dn = c["high"] >= up, c["low"] <= dn
+        if hit_up and hit_dn:
+            return "ambiguous"
+        if hit_up:
+            return "long"
+        if hit_dn:
+            return "short"
+    return "neutral"
+
+
+_REASON_PREFIXES = (
+    ("setup_quality", "setup_quality"), ("direction neutral", "neutral"),
+    ("direction", "direction_not_allowed"), ("calibrated", "low_confidence"),
+    ("risk_state", "risk_state"), ("toxic_flow", "toxic_flow"),
+    ("volatility", "no_volatility"), ("no edge", "no_edge_after_costs"),
+)
+
+
+def _reason_key(reason: str) -> str:
+    for prefix, key in _REASON_PREFIXES:
+        if reason.startswith(prefix):
+            return key
+    return "other"
+
+
+def brier(probs: Dict[str, float], outcome: str) -> float:
+    return sum((probs[k] - (1.0 if k == outcome else 0.0)) ** 2 for k in CLASSES)
+
+
+# ------------------------------------------------------------------ calibration
+def calibration_table(pairs: Sequence[Tuple[float, int]], bins: int = 10) -> List[dict]:
+    """pairs: (predicted probability, 1 if it happened else 0)."""
+    buckets: Dict[int, List[Tuple[float, int]]] = defaultdict(list)
+    for p, y in pairs:
+        buckets[min(int(p * bins), bins - 1)].append((p, y))
+    rows = []
+    for i in range(bins):
+        b = buckets.get(i, [])
+        if b:
+            rows.append({"bin": f"{i / bins:.1f}-{(i + 1) / bins:.1f}", "n": len(b),
+                         "mean_pred": sum(p for p, _ in b) / len(b),
+                         "observed": sum(y for _, y in b) / len(b)})
+    return rows
+
+
+def fit_calibrator(table: Sequence[dict], min_count: int = 30) -> Optional[List[List[float]]]:
+    """Monotone (pool-adjacent-violators) piecewise-linear map through the well-populated bins."""
+    pts = [[r["mean_pred"], r["observed"], r["n"]] for r in table if r["n"] >= min_count]
+    if len(pts) < 2:
+        return None
+    blocks = [[x, y, n] for x, y, n in pts]
+    i = 0
+    while i < len(blocks) - 1:
+        if blocks[i][1] > blocks[i + 1][1]:
+            a, b = blocks[i], blocks[i + 1]
+            n = a[2] + b[2]
+            blocks[i] = [(a[0] * a[2] + b[0] * b[2]) / n, (a[1] * a[2] + b[1] * b[2]) / n, n]
+            del blocks[i + 1]
+            i = max(i - 1, 0)
+        else:
+            i += 1
+    knots = [[0.0, 0.0]]
+    for x, y, _ in blocks:
+        if 0.0 < x < 1.0 and x > knots[-1][0]:
+            knots.append([round(x, 6), round(max(y, knots[-1][1]), 6)])
+    knots.append([1.0, max(1.0, knots[-1][1])])
+    return knots if len(knots) >= 3 else None
+
+
+# ------------------------------------------------------------------ the review
+@dataclass
+class ReviewResult:
+    metrics: dict
+    proposal: dict
+
+    def to_markdown(self) -> str:
+        m = self.metrics
+        lines = [f"# Nightly review ({m['period']})", ""]
+        lines.append(f"Decisions: {m['decisions']} total, {m['resolved']} resolved, "
+                     f"{m['ambiguous']} ambiguous, {m['unresolved']} not yet resolvable.")
+        if m["resolved"]:
+            lines += ["", "## Direction forecasts (triple-barrier)", "",
+                      "| Setup | n | Brier | Climatology Brier | Skill | Outcome mix (L/S/N) |",
+                      "|---|---|---|---|---|---|"]
+            for name, s in sorted(m["per_setup"].items()):
+                mix = "/".join(f"{s['base_rates'][k]:.2f}" for k in CLASSES)
+                lines.append(f"| {name} | {s['n']} | {s['brier']:.4f} | {s['brier_climatology']:.4f} | "
+                             f"{s['skill']:+.3f} | {mix} |")
+            lines += ["", "Skill above 0 means better than always forecasting the observed base rates.",
+                      "", "## Calibration (P(long) and P(short) pooled)", "",
+                      "| Bin | n | Mean forecast | Observed |", "|---|---|---|---|"]
+            for r in m["calibration"]:
+                lines.append(f"| {r['bin']} | {r['n']} | {r['mean_pred']:.3f} | {r['observed']:.3f} |")
+        f = m["fills"]
+        lines += ["", "## Fills and trades", "",
+                  f"Fills: {f['count']}, fees paid: {f['fees']:.2f}, "
+                  f"mean slippage vs mid: {f['mean_slippage_bps']:.2f} bps.",
+                  f"Closed trades: {m['trades']['count']}, win rate: {m['trades']['win_rate']}, "
+                  f"mean return: {m['trades']['mean_ret']}, mean forecast p at entry: "
+                  f"{m['trades']['mean_entry_p']}."]
+        lines += ["", "## Misses", ""]
+        for reason, s in sorted(m["blocked"].items(), key=lambda kv: -kv[1]["n"]):
+            lines.append(f"- Blocked by `{reason}`: {s['n']} times; the model's direction was right "
+                         f"{s['would_have_won']} times ({s['hit_rate']}).")
+        lines += ["", "## Proposal (needs operator approval)", "", "```json",
+                  json.dumps(self.proposal, indent=2), "```"]
+        return "\n".join(lines)
+
+
+def run_review(journal: Journal, min_resolved_for_calibration: int = 200) -> ReviewResult:
+    decisions = list(journal.read("decisions"))
+    candles = list(journal.read("candles"))
+    fills = list(journal.read("fills"))
+    trades = list(journal.read("trades"))
+
+    per_setup: Dict[str, dict] = defaultdict(lambda: {"bs": [], "outcomes": [], "probs": []})
+    pairs: List[Tuple[float, int]] = []
+    blocked: Dict[str, Dict[str, int]] = defaultdict(lambda: {"n": 0, "would_have_won": 0})
+    resolved = ambiguous = unresolved = 0
+
+    for d in decisions:
+        y = label_decision(d["t"], d["price"], d["sig1"], d["horizon"], d["barrier_k"], candles)
+        if y is None:
+            unresolved += 1
+            continue
+        if y == "ambiguous":
+            ambiguous += 1
+            continue
+        resolved += 1
+        probs = d["cal_direction_probs"]
+        s = per_setup[d["setup"]]
+        s["bs"].append(brier(probs, y))
+        s["outcomes"].append(y)
+        pairs.append((probs["long"], int(y == "long")))
+        pairs.append((probs["short"], int(y == "short")))
+        g = d["gate"]
+        if not g["fire"]:
+            chosen = d["decision"]["direction"]
+            for r in g["reasons"]:
+                key = _reason_key(r)
+                blocked[key]["n"] += 1
+                blocked[key]["would_have_won"] += int(chosen != "neutral" and chosen == y)
+
+    setup_metrics = {}
+    for name, s in per_setup.items():
+        n = len(s["outcomes"])
+        counts = Counter(s["outcomes"])
+        base = {k: counts.get(k, 0) / n for k in CLASSES}
+        clim = sum(brier(base, y) for y in s["outcomes"]) / n
+        bs = sum(s["bs"]) / n
+        setup_metrics[name] = {"n": n, "brier": bs, "brier_climatology": clim,
+                               "skill": 1 - bs / clim if clim > 0 else 0.0, "base_rates": base}
+
+    table = calibration_table(pairs)
+    slips = [abs(f["price"] / f["mid"] - 1) * 1e4 for f in fills if f.get("mid")]
+    rets = [t["ret"] for t in trades]
+    entry_p = [d["gate"]["prob"] for d in decisions if d.get("fill")]
+    blocked_out = {k: {**v, "hit_rate": f"{v['would_have_won'] / v['n']:.0%}" if v["n"] and k != "neutral"
+                       else "n/a: no direction to score"}
+                   for k, v in blocked.items()}
+    ts = [d["t"] for d in decisions]
+    metrics = {
+        "period": f"{min(ts)}..{max(ts)}" if ts else "empty",
+        "decisions": len(decisions), "resolved": resolved, "ambiguous": ambiguous,
+        "unresolved": unresolved, "per_setup": setup_metrics, "calibration": table,
+        "fills": {"count": len(fills), "fees": sum(f["fee"] for f in fills),
+                  "mean_slippage_bps": sum(slips) / len(slips) if slips else 0.0},
+        "trades": {"count": len(rets),
+                   "win_rate": f"{sum(r > 0 for r in rets) / len(rets):.0%}" if rets else "n/a",
+                   "mean_ret": f"{sum(rets) / len(rets):+.4%}" if rets else "n/a",
+                   "mean_entry_p": f"{sum(entry_p) / len(entry_p):.3f}" if entry_p else "n/a"},
+        "blocked": blocked_out,
+    }
+
+    proposal: dict = {"calibrator_knots": None, "notes": []}
+    if resolved >= min_resolved_for_calibration:
+        knots = fit_calibrator(table)
+        if knots:
+            proposal["calibrator_knots"] = knots
+            proposal["notes"].append("Install the fitted calibrator so gate and Kelly use calibrated p.")
+    else:
+        proposal["notes"].append(
+            f"Only {resolved} resolved decisions; need {min_resolved_for_calibration} before fitting a calibrator.")
+    for name, s in setup_metrics.items():
+        if s["n"] >= 100 and s["skill"] <= 0:
+            proposal["notes"].append(
+                f"Setup '{name}' has no skill over climatology ({s['skill']:+.3f} on {s['n']}): consider disabling it.")
+    return ReviewResult(metrics, proposal)
+
+
+def write_review(result: ReviewResult, out_dir: Path, stamp: str) -> Tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md = out_dir / f"review-{stamp}.md"
+    prop = out_dir / f"proposal-{stamp}.json"
+    md.write_text(result.to_markdown())
+    prop.write_text(json.dumps(result.proposal, indent=2))
+    return md, prop

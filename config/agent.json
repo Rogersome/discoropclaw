@@ -1,0 +1,35 @@
+{
+  "granularity_s": 900,
+  "gate": {
+    "min_setup_quality": 2,
+    "min_direction_prob": 0.6,
+    "block_toxic_flow": true,
+    "kelly_multiplier": 0.25
+  },
+  "risk": {
+    "max_drawdown": 0.15,
+    "max_position_frac": 0.2,
+    "max_gross_frac": 0.5,
+    "max_daily_loss": 0.03,
+    "near_limit_ratio": 0.75,
+    "kill_switch_file": "KILL",
+    "max_snapshot_age_candles": 2
+  },
+  "costs": {
+    "taker_fee_bps": 6.0,
+    "slippage_bps": 2.0
+  },
+  "escalation": {
+    "enabled": true,
+    "model": "claude-opus-5-5",
+    "cooldown_candles": 4,
+    "max_per_day": 24,
+    "timeout_s": 120.0
+  },
+  "decider": {
+    "kind": "heuristic",
+    "jev_url": "https://api.typesafe.ai/v1/systemone",
+    "jev_model": "jev-latest",
+    "timeout_s": 2.0
+  }
+}

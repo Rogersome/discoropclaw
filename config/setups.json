@@ -1,0 +1,47 @@
+{
+  "as_of": "2026-12-06",
+  "source": "research/2026-12-06-market-research.md",
+  "note": "Compiled from the research finalists. Disabled entries are watch-only: the single-symbol agent cannot express them or the venue is unverified.",
+  "setups": [
+    {
+      "name": "btc_capitulation_long",
+      "symbol": "BTC-USD",
+      "thesis": "Derivatives-led liquidation (futures net selling ~24x spot) into record-low sentiment (Fear & Greed 4) after nine straight weekly losses. Long only once forced selling exhausts: volatility ratio falling, flow no longer one-sided, price holding above the recent low.",
+      "allowed_directions": ["long"],
+      "horizon_candles": 32,
+      "barrier_k": 1.0,
+      "invalidation": "A new low under the Dec 4-5 low (~$41k) led by spot rather than futures volume, renewed spot ETF outflows, or a hawkish surprise at the Dec 9 FOMC (more hikes signalled than the one priced).",
+      "enabled": true
+    },
+    {
+      "name": "btc_trend_short",
+      "symbol": "BTC-USD",
+      "thesis": "Trend continuation: nine weekly losses, spot ETF outflows, a Fed hike priced for Dec 9, and Bitcoin-backed borrowers near collateral calls. Short rallies that fail inside a falling trend.",
+      "allowed_directions": ["short"],
+      "horizon_candles": 16,
+      "barrier_k": 0.75,
+      "invalidation": "BTC reclaims and holds ~$50k (the pre-crash level of Dec 4) on spot volume, spot ETF flows turn positive for several days, or funding turns deeply negative (crowded shorts).",
+      "enabled": true
+    },
+    {
+      "name": "eth_btc_mean_reversion",
+      "symbol": "ETH-BTC",
+      "thesis": "ETH/BTC near 0.028, close to multi-month lows; the next Ethereum upgrade (Glamsterdam) is not before late January at the earliest. Relative value, so watch only until there is a pair-trading path.",
+      "allowed_directions": ["long"],
+      "horizon_candles": 96,
+      "barrier_k": 1.0,
+      "invalidation": "ETH/BTC closes a week below ~0.026, or Glamsterdam slips past Q1 2027.",
+      "enabled": false
+    },
+    {
+      "name": "hype_unlock_absorption",
+      "symbol": "HYPE-USD",
+      "thesis": "Monthly 9.92M HYPE contributor unlock on Dec 6 against fee-funded buybacks; crash volume raises perp DEX fees. Watch only: venue and data feed for HYPE not verified on Coinbase.",
+      "allowed_directions": ["long", "short"],
+      "horizon_candles": 96,
+      "barrier_k": 1.0,
+      "invalidation": "Recipients move unlocked HYPE to exchanges in size, or 30-day fee revenue falls below the run rate.",
+      "enabled": false
+    }
+  ]
+}
