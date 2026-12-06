@@ -524,10 +524,10 @@ function renderActivity() {
 function renderLog() {
   const rows = S.decisions.slice(-300).reverse().map((d) => {
     const p = d.cal_direction_probs, dir = d.decision.direction;
-    return [fmtDT(d.t), d.setup, `${dir} ${dir === "neutral" ? "" : fmtPct(p[dir])}`, d.decision.regime.replace("_", " "), `${d.decision.setup_quality}/3`,
+    return [fmtDT(d.t), d.setup, d.decider || "heuristic", `${dir} ${dir === "neutral" ? "" : fmtPct(p[dir])}`, d.decision.regime.replace("_", " "), `${d.decision.setup_quality}/3`,
       d.gate.fire ? (d.fill ? "Opened" : d.skipped ? "Skipped" : "Fired, no fill") : "No trade", (d.gate.reasons || []).join("; ")];
   });
-  $("log").replaceChildren(table(["Time", "Setup", "Direction", "Regime", "Quality", "Outcome", "Why not"], rows, "No decisions yet."));
+  $("log").replaceChildren(table(["Time", "Setup", "Model", "Direction", "Regime", "Quality", "Outcome", "Why not"], rows, "No decisions yet."));
 }
 function renderSnapshot() {
   const st = [...S.steps].reverse().find((x) => x.snapshot);
