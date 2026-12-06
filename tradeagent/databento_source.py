@@ -4,7 +4,8 @@ Datasets (configurable):
   EQUS.SUMMARY  ohlcv-1d    consolidated daily bars (Nasdaq NLS+ end-of-day statistics)
   EQUS.MINI     ohlcv-1m    1-minute bars aggregated across venues, summed into 5-minute bars
                 bbo-1m      top of book sampled each minute (spread checks)
-                definition  instrument details incl. the ISO CFI code (exact ETF / stock typing)
+                definition  instrument details (the CFI code is empty in these datasets, so ETFs are
+                            typed with Nasdaq Trader's symbol directory: symbol_directory.py)
 Point-in-time universe: every symbol with a daily bar on a date traded that day, so names that
 were later delisted are included (no survivorship from a current asset list).
 
@@ -124,7 +125,8 @@ class DatabentoHistory:
 
     def __init__(self, cache_dir: str | Path = "cache/databento", bar_minutes: int = 5, max_cost: float = 20.0,
                  daily_dataset: str = "EQUS.SUMMARY", intraday_dataset: str = "EQUS.MINI", reference_symbol: str = "SPY",
-                 chunk: int = 1000, log: Callable[[str], None] = print, client=None, reference_client=None):
+                 chunk: int = 1000, log: Callable[[str], None] = print, client=None, reference_client=None,
+                 symbol_directory: Optional[dict] = None):
         if client is None:
             key = os.environ.get("DATABENTO_API_KEY")
             if not key:
@@ -148,6 +150,17 @@ class DatabentoHistory:
         self._daily_window = None
         self._sessions: Dict[str, Session] = {}
         self._ranges: Dict[tuple, Optional[int]] = {}
+        self._directory = symbol_directory  # Nasdaq symbol directory (ETF flags, names); loaded when needed
+
+    def directory(self) -> dict:
+        if self._directory is None:
+            from .symbol_directory import load_directory
+
+            self._directory, notes = load_directory(self.cache / "symdir")
+            for n in notes:
+                self.notes.append("Nasdaq symbol directory: " + n)
+                self.log("  Nasdaq symbol directory: " + n)
+        return self._directory
 
     # -- plumbing
     def _key(self, kind: str, params: dict) -> Path:
@@ -353,13 +366,26 @@ class DatabentoHistory:
                 raise
             except Exception as e:
                 self.notes.append(f"definitions for {d} unavailable ({type(e).__name__}); ETFs fall back to name rules")
-        have_cfi = sum(1 for v in info.values() if v[0])
-        self.notes.append(f"CFI codes for {have_cfi} of {len(daily)} symbols")
+        from .symbol_directory import lookup
+
+        directory = self.directory()
         out = []
         for sym, bars in sorted(daily.items()):
             cfi, _stype, exch = info.get(sym, ["", "", ""])
             status = "active" if bars and bars[-1].date == last else "inactive"
-            out.append(AssetInfo(sym, "", exch, status, True, cfi))
+            listing = None if cfi else lookup(directory, sym)
+            out.append(AssetInfo(sym, listing.name if listing else "", exch or (listing.exchange if listing else ""),
+                                 status, True, cfi, fund=listing.etf if listing else None))
+        n_cfi = sum(1 for a in out if a.cfi)
+        n_listed = sum(1 for a in out if a.fund is not None)
+        unknown = [a for a in out if not a.cfi and a.fund is None]
+        msg = (f"asset types: {n_cfi} of {len(out)} symbols by CFI code, {n_listed} by today's Nasdaq symbol directory "
+               f"({sum(1 for a in out if a.fund)} ETFs); {len(unknown)} not typed ({sum(a.status == 'inactive' for a in unknown)} "
+               f"of them stopped trading in the window), so kept as stocks")
+        self.notes.append(msg)
+        self.log("  " + msg)
+        if not directory:
+            self.log("  WARNING: no symbol directory, so ETFs cannot be told from stocks: see the notes")
         return out
 
     def daily_bars(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[DailyBar]]:
@@ -458,4 +484,8 @@ class DatabentoHistory:
                 lines.append(line)
             except Exception as e:
                 lines.append(f"{ds}: cannot list schemas ({type(e).__name__}: {e})")
+        d = self.directory()
+        listings = {id(v): v for v in d.values()}.values()
+        lines.append(f"Nasdaq symbol directory: {len(listings)} listings, {sum(1 for x in listings if x.etf)} ETFs"
+                     if d else "Nasdaq symbol directory: NOT available (ETFs cannot be told from stocks)")
         return lines

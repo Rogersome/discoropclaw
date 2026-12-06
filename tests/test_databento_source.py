@@ -11,7 +11,9 @@ dbn = pytest.importorskip("databento_dbn")
 from tradeagent.databento_source import (BudgetExceeded, DatabentoHistory, aggregate_minutes, bbo_rows,  # noqa: E402
                                          daily_from_rows, detect_splits, ohlcv_rows)
 from tradeagent.config import parse_utc  # noqa: E402
-from tradeagent.scanner import DailyBar, ny_ts  # noqa: E402
+from tradeagent.config import ScannerConfig  # noqa: E402
+from tradeagent.scanner import DailyBar, filter_asset_type, ny_ts  # noqa: E402
+from tradeagent.symbol_directory import parse_directory  # noqa: E402
 
 PX = 1_000_000_000  # DBN fixed-point scale
 
@@ -127,9 +129,16 @@ class FakeClient:
         return self.fixtures[p["schema"]]
 
 
+SYMDIR = parse_directory(
+    "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+    "SPY|SPDR S&P 500 ETF Trust|P|SPY|Y|100|N|SPY\n"
+    "AAA|Triple A Corp. Common Stock|N|AAA|N|100|N|AAA\n"
+    "File Creation Time: 1204202618:01|||||||\n")
+
+
 def provider(tmp_path, **kw):
     return DatabentoHistory(tmp_path / "cache", client=kw.pop("client", None) or FakeClient(), log=lambda *_: None,
-                            reference_client=None, **kw)
+                            reference_client=None, symbol_directory=kw.pop("symbol_directory", SYMDIR), **kw)
 
 
 def test_rows_from_real_dbn_records():
@@ -168,6 +177,21 @@ def test_sessions_universe_and_cfi(tmp_path):
     assert p.point_in_time_universe
 
 
+def test_without_cfi_codes_etfs_come_from_the_symbol_directory(tmp_path):
+    """Databento's EQUS definitions have empty CFI codes: the Nasdaq directory types the symbols."""
+    c = FakeClient()
+    c.definitions["cfi"] = ""
+    p = provider(tmp_path, client=c)
+    p.sessions("2026-11-30", "2026-12-04")
+    assets = {a.symbol: a for a in p.assets()}
+    assert (assets["SPY"].fund, assets["SPY"].name) == (True, "SPDR S&P 500 ETF Trust")
+    assert assets["AAA"].fund is False and assets["OLD"].fund is None  # OLD delisted: not in today's list
+    cfg = ScannerConfig()
+    assert filter_asset_type(assets["SPY"], cfg).reason == "ETF/ETN (by listing)"
+    assert filter_asset_type(assets["AAA"], cfg).passed and filter_asset_type(assets["OLD"], cfg).passed
+    assert any("1 not typed (1 of them stopped trading in the window)" in n for n in p.notes)
+
+
 def test_day_data_quotes_and_cutoff(tmp_path):
     p = provider(tmp_path)
     p.sessions("2026-11-30", "2026-12-04")
@@ -200,8 +224,9 @@ def test_splits_fall_back_to_prices_and_check(tmp_path):
     assert p.splits(["AAA"], "2026-11-30", "2026-12-04") == {}
     assert any("detected from prices" in n for n in p.notes)
     lines = p.check()
-    assert all("all needed schemas available" in line for line in lines)
-    assert all("published through 2026-12-05T00:00:00Z" in line for line in lines)
+    assert all("all needed schemas available" in line and "published through 2026-12-05T00:00:00Z" in line
+               for line in lines[:2])
+    assert lines[2] == "Nasdaq symbol directory: 2 listings, 1 ETFs"
 
 
 def test_requests_are_trimmed_to_the_published_range(tmp_path):

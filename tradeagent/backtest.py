@@ -204,9 +204,18 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
     amap = {a.symbol: dataclasses.replace(a, tradable=True) for a in assets}
     for b in bs.baseline:
         amap.setdefault(b, AssetInfo(b, b, "ARCA"))
-    stage0 = [a.symbol for a in assets if filter_symbol_lists(a, scfg).passed and filter_asset_type(a, scfg).passed]
+    stage0, excluded = [], defaultdict(int)
+    for a in assets:
+        r = filter_symbol_lists(a, scfg)
+        r = filter_asset_type(a, scfg) if r.passed else r
+        if r.passed:
+            stage0.append(a.symbol)
+        else:
+            excluded[re.sub(r" \((?!by )[^)]*\)$", "", r.reason)] += 1  # keep "(by listing)", drop names
     log(f"Universe: {len(assets)} assets ({sum(a.status == 'inactive' for a in assets)} inactive); "
         f"{len(stage0)} left after asset-type filters")
+    if excluded:
+        log("  excluded: " + ", ".join(f"{n} {k}" for k, n in sorted(excluded.items(), key=lambda kv: -kv[1])))
 
     # 3. daily bars, splits and the daily pre-filter
     daily = provider.daily_bars(sorted(set(stage0) | set(bs.baseline)), start, end)
@@ -235,7 +244,8 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
         if bs.estimate_only:
             return {"estimate_only": True, "estimated_cost_so_far": spent, "estimated_intraday_cost": est,
                     "sessions": len(test_dates), "candidates_per_day": {d: len(c) for d, c in cand.items()},
-                    "distinct_candidates": len(union), "notes": list(getattr(provider, "notes", []))}
+                    "distinct_candidates": len(union), "asset_type_exclusions": dict(excluded),
+                    "notes": list(getattr(provider, "notes", []))}
     elif bs.estimate_only:
         log("This data source has no cost estimate; nothing to do")
         return {"estimate_only": True}

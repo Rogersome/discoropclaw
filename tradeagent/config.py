@@ -201,7 +201,16 @@ class ScannerConfig:
     # Only checked on names that already look like funds: a leveraged or inverse fund.
     leveraged_name_patterns: List[str] = field(default_factory=lambda: [
         r"\b-?[1-5](\.\d+)?x\b", r"\bUltra(Pro|Short)?\b", r"\bLeveraged\b", r"\bInverse\b", r"\bBull\b",
-        r"\bBear\b", r"\bShort\b", r"\bDaily Target\b"])
+        r"\bBear\b", r"\bShort\b(?![- ]Term)", r"\bDaily Target\b"])
+    # With an exchange listing (Databento + Nasdaq symbol directory) the security name separates
+    # common shares and ADRs from warrants, units, rights, preferreds and notes. A name that says
+    # common/ordinary/depositary shares wins over the exclusions ("Preferred Bank Common Stock").
+    common_name_patterns: List[str] = field(default_factory=lambda: [
+        r"\bCommon (Stock|Shares)\b", r"\bOrdinary Shares?\b", r"\bAmerican Depositary\b", r"\bADS\b",
+        r"\bClass [A-Z] (Common|Ordinary)\b"])
+    non_common_name_patterns: List[str] = field(default_factory=lambda: [
+        r"\bWarrants?\b", r"\bRights?\b", r"\bUnits?\b", r"\bPreferred\b", r"\bNotes?\b", r"\bDebentures?\b",
+        r"\bDepositary Shares\b.*\bSeries\b", r"\bTest\b"])
     include_symbols: List[str] = field(default_factory=list)  # always considered (still filtered)
     exclude_symbols: List[str] = field(default_factory=list)  # never considered
 

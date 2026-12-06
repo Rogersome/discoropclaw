@@ -36,7 +36,8 @@ class AssetInfo:
     exchange: str = ""
     status: str = "active"
     tradable: bool = True
-    cfi: str = ""  # ISO 10962 instrument code when the data source provides it (e.g. Databento)
+    cfi: str = ""  # ISO 10962 instrument code when the data source provides it
+    fund: Optional[bool] = None  # an exchange listing says whether it is an ETF (None: not known)
 
 
 @dataclass(frozen=True)
@@ -281,14 +282,24 @@ def _matches(patterns: Sequence[str], text: str) -> bool:
     return any(re.search(p, text, re.IGNORECASE) for p in patterns)
 
 
+def type_source(asset: AssetInfo) -> str:
+    return "by CFI" if asset.cfi else "by listing" if asset.fund is not None else "by name"
+
+
 def classify_asset(asset: AssetInfo, cfg: ScannerConfig) -> Dict[str, bool]:
     """ETF / leveraged ETF / OTC / common stock. With a CFI code (ISO 10962) funds are exact:
     C* = collective investment vehicles (ETFs, funds), D* = debt (ETNs); E S/D = shares and
-    depositary receipts. Without one, funds are recognised by name (approximate)."""
+    depositary receipts. With an exchange listing's ETF flag (Nasdaq symbol directory) funds are
+    exact too, and the security name tells warrants, units, rights and preferreds from common
+    shares. Otherwise funds are recognised by name (approximate)."""
     cfi = asset.cfi.upper()
     if cfi:
         is_fund = cfi[0] in "CD"
         common = cfi[:2] in ("ES", "ED")
+    elif asset.fund is not None:
+        is_fund = asset.fund or bool(re.search(r"\bETNs?\b|Exchange[- ]Traded Notes?", asset.name, re.IGNORECASE))
+        common = _matches(cfg.common_name_patterns, asset.name) or not _matches(cfg.non_common_name_patterns,
+                                                                                asset.name)
     else:
         is_fund = _matches(cfg.etf_name_patterns, asset.name)
         common = True  # unknown: do not exclude
@@ -308,13 +319,14 @@ def filter_asset_type(asset: AssetInfo, cfg: ScannerConfig) -> FilterResult:
     kind = classify_asset(asset, cfg)
     if cfg.exclude_otc and kind["otc"]:
         return FilterResult("asset_type", False, None, "OTC")
-    how = "by CFI" if asset.cfi else "by name"
+    how = type_source(asset)
     if cfg.exclude_leveraged_etf and kind["leveraged_etf"]:
         return FilterResult("asset_type", False, None, f"leveraged ETF ({how})")
     if cfg.exclude_etf and kind["etf"]:
         return FilterResult("asset_type", False, None, f"ETF/ETN ({how})")
     if not kind["common"]:
-        return FilterResult("asset_type", False, None, f"not a common stock or ADR (CFI {asset.cfi})")
+        return FilterResult("asset_type", False, None, "not a common stock or ADR "
+                            + (f"(CFI {asset.cfi})" if asset.cfi else f"({asset.name[:60]})"))
     return FilterResult("asset_type", True, None)
 
 

@@ -38,8 +38,25 @@
     "\\bInverse\\b",
     "\\bBull\\b",
     "\\bBear\\b",
-    "\\bShort\\b",
+    "\\bShort\\b(?![- ]Term)",
     "\\bDaily Target\\b"
+  ],
+  "common_name_patterns": [
+    "\\bCommon (Stock|Shares)\\b",
+    "\\bOrdinary Shares?\\b",
+    "\\bAmerican Depositary\\b",
+    "\\bADS\\b",
+    "\\bClass [A-Z] (Common|Ordinary)\\b"
+  ],
+  "non_common_name_patterns": [
+    "\\bWarrants?\\b",
+    "\\bRights?\\b",
+    "\\bUnits?\\b",
+    "\\bPreferred\\b",
+    "\\bNotes?\\b",
+    "\\bDebentures?\\b",
+    "\\bDepositary Shares\\b.*\\bSeries\\b",
+    "\\bTest\\b"
   ],
   "include_symbols": [],
   "exclude_symbols": [],

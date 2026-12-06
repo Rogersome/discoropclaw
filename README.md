@@ -122,10 +122,14 @@ python -m tradeagent backtest --days 60                      # SPY+QQQ vs the wa
 
 **Data sources:** `--source alpaca` (free paper-account keys) or `--source databento` (API key in
 `DATABENTO_API_KEY`; new accounts get free credit). Databento gives a point-in-time universe (every
-symbol that traded each day, including later-delisted ones) and exact ETF typing from ISO CFI codes.
+symbol that traded each day, including later-delisted ones). Its US equity definitions carry no
+CFI codes, so ETFs, warrants, units and preferreds are typed with Nasdaq Trader's public symbol
+directory (downloaded to `cache/databento/symdir`, refreshed every 3 days). That list is today's:
+symbols delisted since cannot be typed and are kept as stocks (counted in the run notes).
 Every Databento download is priced first and the run stops before `--max-cost` (default $20);
-`--estimate-only` prices a run without downloading the intraday data, and `--check` verifies the
-datasets. Example: `python -m tradeagent backtest --source databento --days 60 --estimate-only`.
+a paid download is saved before it is processed, so nothing is bought twice. `--estimate-only`
+prices a run without downloading the intraday data, and `--check` verifies the datasets and the
+symbol directory. Example: `python -m tradeagent backtest --source databento --days 60 --estimate-only`.
 
 The backtest compares the current selection (SPY + QQQ) with the scanner's watchlist using the
 same entry and exit logic (`config/setups_scanner.json` templates, the offline heuristic decider,
