@@ -4,4 +4,5 @@ requests>=2.31
 truststore>=0.9  # verify TLS with the OS certificate store
 tzdata  # time zones on Windows (US market hours)
 anthropic>=2.17   # only needed for Opus escalation
+databento>=0.92  # US stock history for the scanner backtest (pulls in pandas, pyarrow)
 pytest>=8.0

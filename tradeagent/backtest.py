@@ -54,6 +54,7 @@ class BacktestSettings:
     news: bool = False
     refresh_min: Optional[int] = None  # override the scanner's refresh interval (speed)
     history_sessions: int = 10  # days of 15-minute candles given to the trading agent
+    estimate_only: bool = False  # price the intraday downloads (where the source supports it) and stop
 
     def __post_init__(self):
         if self.days < 1 or self.slippage_pct < 0 or self.fee_bps < 0 or self.cash <= 0:
@@ -226,6 +227,19 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
         for d in dates[max(0, i - hist_n):i + 1]:
             need[d] |= set(cand[D]) | set(bs.baseline)
 
+    if hasattr(provider, "estimate_day_data_cost"):
+        est = provider.estimate_day_data_cost(need)
+        spent = getattr(provider, "estimated_cost", 0.0)
+        log(f"Estimated cost: ${spent:.2f} so far (daily bars, calendar, definitions) + ${est:.2f} for intraday bars "
+            f"({sum(len(v) for v in need.values())} symbol-days), plus a little for spread checks")
+        if bs.estimate_only:
+            return {"estimate_only": True, "estimated_cost_so_far": spent, "estimated_intraday_cost": est,
+                    "sessions": len(test_dates), "candidates_per_day": {d: len(c) for d, c in cand.items()},
+                    "distinct_candidates": len(union), "notes": list(getattr(provider, "notes", []))}
+    elif bs.estimate_only:
+        log("This data source has no cost estimate; nothing to do")
+        return {"estimate_only": True}
+
     profiles: Dict[str, Dict[str, tuple]] = defaultdict(dict)
     c15: Dict[str, Dict[str, tuple]] = defaultdict(dict)
     accounts = {arm: RiskGuardedBroker(PaperBroker(bs.cash, acfg.costs), RiskLayer(acfg.risk, out / arm))
@@ -234,7 +248,7 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
     equity_by_day: Dict[str, List[Tuple[str, float]]] = {arm: [] for arm in ARMS}
     names_per_day: Dict[str, List[int]] = {arm: [] for arm in ARMS}
     diagnostics: List[dict] = []
-    stats = {"quotes_fetched": 0, "spread_checked": 0, "scans": 0}
+    stats = {"quotes_fetched": 0, "spread_checked": 0, "scans": 0, "symbol_days": 0, "premarket_symbol_days": 0}
     scans_path = out / "scans.jsonl"
     scans_path.write_text("", encoding="utf-8")
     news_all = None
@@ -269,6 +283,10 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
                                               and amap.get(x["symbol"]) and amap[x["symbol"]].status == "inactive"}),
             "feed": scfg.data_feed, "data_lag_min": scfg.data_lag_min, "news": bs.news, **stats,
             "api_calls": getattr(provider, "calls", None),
+            "source": type(provider).__name__,
+            "point_in_time_universe": bool(getattr(provider, "point_in_time_universe", False)),
+            "estimated_cost_usd": getattr(provider, "estimated_cost", None),
+            "source_notes": list(getattr(provider, "notes", [])),
         },
     }
     _write_outputs(out, report, trades)
@@ -282,6 +300,12 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
     hist_dates = dates[max(0, i - max(cfg_pass.rvol_days, bs.history_sessions)):i]
     candle_hist = dates[max(0, i - bs.history_sessions):i]
     quotes: Dict[str, Quote] = {}
+    pre_slots = (9 * 60 + 30 - 4 * 60) // cfg_pass.bar_minutes  # 04:00-09:30 in the volume profile
+    for s in syms:
+        x = dd.get(s)
+        if x is not None:
+            stats["symbol_days"] += 1
+            stats["premarket_symbol_days"] += int(bool(x.profile) and x.profile[pre_slots - 1] > 0)
 
     def td_for(sym: str) -> TickerData:
         x = dd.get(sym)
@@ -299,8 +323,12 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
         first = run_scan(as_of, uni, cfg_pass, open_pos, phase)
         top = first.candidates[:bs.spread_check_top] if phase == "premarket" else first.candidates[:cfg_pass.top_n]
         missing = [c["symbol"] for c in top if c["symbol"] not in quotes]
+        if missing and hasattr(provider, "quotes_before"):
+            got = provider.quotes_before(missing, first.cutoff)
+        else:
+            got = {s: provider.quote_before(s, first.cutoff) for s in missing}
         for s in missing:
-            q = provider.quote_before(s, first.cutoff)
+            q = got.get(s)
             quotes[s] = q if q is not None else Quote(first.cutoff - 1, 0.0, 0.0)  # "checked, no quote"
             stats["quotes_fetched"] += 1
         if missing:
@@ -422,6 +450,18 @@ def _write_outputs(out: Path, report: dict, trades: Dict[str, List[dict]]) -> No
     (out / "report.md").write_text(report_markdown(report), encoding="utf-8")
 
 
+def _premarket_note(d: dict) -> str:
+    n, pre = d.get("symbol_days") or 0, d.get("premarket_symbol_days") or 0
+    if not n:
+        return ""
+    share = pre / n
+    msg = f"- Pre-market volume found for {share:.0%} of candidate symbol-days."
+    if share < 0.2:
+        msg += (" WARNING: the data has little or no pre-market trading, so pre-market relative volume is "
+                "mostly unknown and the opening list is ranked mainly by gap.")
+    return msg
+
+
 def _fmt(x, nd=2, suffix=""):
     return "n/a" if x is None else f"{x:,.{nd}f}{suffix}"
 
@@ -451,13 +491,21 @@ def report_markdown(r: dict) -> str:
         f"- Scanner picks at 09:25: average |gap| {_fmt(r['selection']['scanner'].get('avg_abs_gap_pct_at_0925'), 2, '%')}, "
         f"average time-of-day relative volume {_fmt(r['selection']['scanner'].get('avg_rvol_at_0925'), 2)}.", "",
         "## Data notes", "",
-        f"- Survivorship: the universe is today's Alpaca asset list ({r['data']['assets_active']} active, "
-        f"{r['data']['assets_inactive']} inactive). Inactive names with data in the window: "
-        f"{r['data']['inactive_with_daily_data']}; ever selected: {len(r['data']['inactive_ever_selected'])}. "
-        "This is not a point-in-time universe, so stocks that were delisted earlier are missing; results are "
-        "biased toward survivors.",
+        (f"- Survivorship: point-in-time universe from {r['data']['source']}: every symbol that traded in the "
+         f"window, including {r['data']['assets_inactive']} that stopped trading before it ended; "
+         f"{len(r['data']['inactive_ever_selected'])} of those were ever selected."
+         if r["data"].get("point_in_time_universe") else
+         f"- Survivorship: the universe is today's asset list ({r['data']['assets_active']} active, "
+         f"{r['data']['assets_inactive']} inactive). Inactive names with data in the window: "
+         f"{r['data']['inactive_with_daily_data']}; ever selected: {len(r['data']['inactive_ever_selected'])}. "
+         "This is not a point-in-time universe, so stocks that were delisted earlier are missing; results are "
+         "biased toward survivors."),
+        *[f"- {n}" for n in r["data"].get("source_notes", [])],
+        (f"- Estimated data cost of this run: ${r['data']['estimated_cost_usd']:.2f}."
+         if r["data"].get("estimated_cost_usd") is not None else ""),
         f"- Feed: {r['data']['feed']}, with a {r['data']['data_lag_min']}-minute data lag in every scan.",
         f"- Spreads were checked only for the top-ranked names ({r['data']['quotes_fetched']} quotes fetched).",
+        _premarket_note(r["data"]),
         "- Halts are not modelled (no halt history on the free plan), and today's 'tradable' flag is ignored "
         "for past dates (it would remove every delisted name).",
         f"- News catalyst: {'on' if r['data']['news'] else 'off (feature unknown for all names, so it does not change ranks)'}.",
@@ -482,7 +530,10 @@ def scan_at(provider: HistoryProvider, scfg: ScannerConfig, as_of: int, spread_c
     if not dates or dates[-1] != D:
         log(f"{D} is not a trading day; scanning with the latest available data anyway")
     assets = provider.assets()
-    amap = {a.symbol: a for a in assets if a.status == "active"}  # live: today's tradable names
+    if getattr(provider, "point_in_time_universe", False):
+        amap = {a.symbol: a for a in assets}  # membership must not depend on trading on the scan day
+    else:
+        amap = {a.symbol: a for a in assets if a.status == "active"}  # live: today's tradable names
     stage0 = [s for s, a in amap.items() if filter_symbol_lists(a, scfg).passed and filter_asset_type(a, scfg).passed]
     log(f"{len(amap)} active assets, {len(stage0)} after asset-type filters; loading daily bars...")
     daily = provider.daily_bars(stage0, start, D)
@@ -513,7 +564,10 @@ def scan_at(provider: HistoryProvider, scfg: ScannerConfig, as_of: int, spread_c
                 for s in cand}
 
     first = run_scan(as_of, uni(), dataclasses.replace(scfg, spread_missing="pass"), open_positions)
-    for c in first.candidates[:spread_check_top]:
-        q = provider.quote_before(c["symbol"], first.cutoff)
-        quotes[c["symbol"]] = q if q is not None else Quote(first.cutoff - 1, 0.0, 0.0)
+    top = [c["symbol"] for c in first.candidates[:spread_check_top]]
+    got = (provider.quotes_before(top, first.cutoff) if hasattr(provider, "quotes_before")
+           else {s: provider.quote_before(s, first.cutoff) for s in top})
+    for s in top:
+        q = got.get(s)
+        quotes[s] = q if q is not None else Quote(first.cutoff - 1, 0.0, 0.0)
     return run_scan(as_of, uni(), dataclasses.replace(scfg, spread_missing="fail"), open_positions)

@@ -40,6 +40,8 @@ def test_backtest_end_to_end(tmp_path):
     sel = r["selection"]
     assert sel["scanner"]["avg_intraday_range_pct"] > sel["current"]["avg_intraday_range_pct"]
     assert r["data"]["assets_inactive"] == 1
+    assert r["data"]["premarket_symbol_days"] == r["data"]["symbol_days"] > 0
+    assert "Pre-market volume found for 100%" in (tmp_path / "report.md").read_text()
     assert (tmp_path / "report.md").read_text().startswith("# Scanner backtest")
     assert (tmp_path / "trades.csv").exists()
 

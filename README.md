@@ -19,7 +19,7 @@ Two things live here:
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                                   # 200 tests, offline
+python -m pytest -q                                   # 213 tests, offline
 
 # End-to-end on synthetic data (plumbing only; says nothing about edge)
 python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
@@ -119,6 +119,13 @@ python -m tradeagent scan --at "2026-12-04 09:25"          # or --at now
 python -m tradeagent backtest --days 5                       # quick check first
 python -m tradeagent backtest --days 60                      # SPY+QQQ vs the watchlist
 ```
+
+**Data sources:** `--source alpaca` (free paper-account keys) or `--source databento` (API key in
+`DATABENTO_API_KEY`; new accounts get free credit). Databento gives a point-in-time universe (every
+symbol that traded each day, including later-delisted ones) and exact ETF typing from ISO CFI codes.
+Every Databento download is priced first and the run stops before `--max-cost` (default $20);
+`--estimate-only` prices a run without downloading the intraday data, and `--check` verifies the
+datasets. Example: `python -m tradeagent backtest --source databento --days 60 --estimate-only`.
 
 The backtest compares the current selection (SPY + QQQ) with the scanner's watchlist using the
 same entry and exit logic (`config/setups_scanner.json` templates, the offline heuristic decider,
@@ -258,9 +265,9 @@ looks profitable.
 ```
 tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
               loop, journal, review, data (Coinbase, Kraken, Alpaca, CSV), synth, cli,
-              scanner (stocks in play), universe (Alpaca history + cache), backtest,
+              scanner (stocks in play), universe (Alpaca history + cache), databento_source, backtest,
               dashboard (.py server + .html page)
-tests/        one test file per module (200 tests)
+tests/        one test file per module (213 tests)
 config/       agent.json + setups.json (crypto), agent_us.json + setups_us.json (US stocks),
               scanner_us.json + setups_scanner.json (stocks-in-play scanner and its templates),
               calibration.json (after approval)

@@ -335,18 +335,38 @@ def _ny_moment(text: str) -> int:
     return ny_ts(day, hhmm[:5])
 
 
+def make_history(args, scfg, log=print):
+    """The market-data source for scan/backtest: Alpaca or Databento."""
+    if args.source == "databento":
+        from .databento_source import DatabentoHistory
+
+        return DatabentoHistory(args.cache or "cache/databento", scfg.bar_minutes, args.max_cost, log=log)
+    from .universe import AlpacaHistory
+
+    return AlpacaHistory(args.cache or "cache/alpaca", scfg.data_feed, scfg.bar_minutes)
+
+
+DATABENTO_HINT = """\
+Databento needs an API key: sign in at databento.com, open API keys, and set DATABENTO_API_KEY as a
+user environment variable (then open a new window). New accounts get free credit; every download is
+priced first and stops at --max-cost."""
+
+
+def _source_hint(args):
+    print(DATABENTO_HINT if args.source == "databento" else ALPACA_HINT, file=sys.stderr)
+
+
 def cmd_scan(args) -> int:
     from .backtest import scan_at, _git_version
     from .config import ScannerConfig
     from .scanner import scan_record
-    from .universe import AlpacaHistory
 
     scfg = ScannerConfig.load(args.scanner)
     try:
-        provider = AlpacaHistory(args.cache, scfg.data_feed, scfg.bar_minutes)
-    except ValueError as e:
+        provider = make_history(args, scfg)
+    except (ValueError, ImportError) as e:
         print(e, file=sys.stderr)
-        print(ALPACA_HINT, file=sys.stderr)
+        _source_hint(args)
         return 1
     as_of = _ny_moment(args.at)
     res = scan_at(provider, scfg, as_of, args.spread_check_top, news=args.news)
@@ -368,22 +388,39 @@ def cmd_scan(args) -> int:
 def cmd_backtest(args) -> int:
     from .backtest import BacktestSettings, load_templates, run_backtest
     from .config import ScannerConfig
-    from .universe import AlpacaHistory
 
     scfg = ScannerConfig.load(args.scanner)
     acfg = AgentConfig.load(args.config)
     try:
-        provider = AlpacaHistory(args.cache, scfg.data_feed, scfg.bar_minutes)
-    except ValueError as e:
+        provider = make_history(args, scfg)
+    except (ValueError, ImportError) as e:
         print(e, file=sys.stderr)
-        print(ALPACA_HINT, file=sys.stderr)
+        _source_hint(args)
         return 1
+    if args.check:
+        if not hasattr(provider, "check"):
+            print("This source has no check.")
+            return 0
+        print("\n".join(provider.check()))
+        return 0
     bs = BacktestSettings(days=args.days, end=args.end, slippage_pct=args.slippage_pct, fee_bps=args.fee_bps,
-                          refresh_min=args.refresh_min, news=args.news, spread_check_top=args.spread_check_top)
-    report = run_backtest(provider, scfg, acfg, load_templates(args.setups), bs, args.out)
+                          refresh_min=args.refresh_min, news=args.news, spread_check_top=args.spread_check_top,
+                          estimate_only=args.estimate_only)
+    try:
+        report = run_backtest(provider, scfg, acfg, load_templates(args.setups), bs, args.out)
+    except Exception as e:
+        if type(e).__name__ == "BudgetExceeded":
+            print(f"\nStopped before spending more: {e}", file=sys.stderr)
+            return 3
+        raise
+    if report.get("estimate_only"):
+        print(json.dumps(report, indent=2))
+        print("\nNothing was downloaded beyond daily bars, the calendar and definitions. Run again without "
+              "--estimate-only (and with --max-cost above the estimate) to run the backtest.")
+        return 0
     print((Path(args.out) / "report.md").read_text(encoding="utf-8"))
     print(f"Files: {args.out}/report.md, report.json, trades.csv, scans.jsonl")
-    return 0 if report else 1
+    return 0
 
 
 def cmd_review(args) -> int:
@@ -507,7 +544,9 @@ def main(argv=None) -> int:
     sc.add_argument("--at", default="now", help="'now' or 'YYYY-MM-DD HH:MM' New York time")
     sc.add_argument("--scanner", default=str(ROOT / "config" / "scanner_us.json"))
     sc.add_argument("--run-dir", default="runs/scanner")
-    sc.add_argument("--cache", default="cache/alpaca")
+    sc.add_argument("--source", choices=["alpaca", "databento"], default="alpaca")
+    sc.add_argument("--max-cost", type=float, default=20.0, help="Databento: stop before spending more (USD)")
+    sc.add_argument("--cache", default=None, help="default: cache/<source>")
     sc.add_argument("--spread-check-top", type=int, default=30)
     sc.add_argument("--news", action="store_true", help="use Alpaca news for the catalyst flag")
     sc.set_defaults(fn=cmd_scan)
@@ -523,7 +562,11 @@ def main(argv=None) -> int:
     bt.add_argument("--scanner", default=str(ROOT / "config" / "scanner_us.json"))
     bt.add_argument("--config", default=str(ROOT / "config" / "agent_us.json"))
     bt.add_argument("--setups", default=str(ROOT / "config" / "setups_scanner.json"))
-    bt.add_argument("--cache", default="cache/alpaca")
+    bt.add_argument("--source", choices=["alpaca", "databento"], default="alpaca")
+    bt.add_argument("--max-cost", type=float, default=20.0, help="Databento: stop before spending more (USD)")
+    bt.add_argument("--estimate-only", action="store_true", help="Databento: price the run, download only daily data")
+    bt.add_argument("--check", action="store_true", help="check the data source's datasets and schemas, then stop")
+    bt.add_argument("--cache", default=None, help="default: cache/<source>")
     bt.add_argument("--out", default="runs/backtest-scanner")
     bt.set_defaults(fn=cmd_backtest)
 

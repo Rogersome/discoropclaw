@@ -36,6 +36,7 @@ class AssetInfo:
     exchange: str = ""
     status: str = "active"
     tradable: bool = True
+    cfi: str = ""  # ISO 10962 instrument code when the data source provides it (e.g. Databento)
 
 
 @dataclass(frozen=True)
@@ -281,9 +282,18 @@ def _matches(patterns: Sequence[str], text: str) -> bool:
 
 
 def classify_asset(asset: AssetInfo, cfg: ScannerConfig) -> Dict[str, bool]:
-    is_fund = _matches(cfg.etf_name_patterns, asset.name)
+    """ETF / leveraged ETF / OTC / common stock. With a CFI code (ISO 10962) funds are exact:
+    C* = collective investment vehicles (ETFs, funds), D* = debt (ETNs); E S/D = shares and
+    depositary receipts. Without one, funds are recognised by name (approximate)."""
+    cfi = asset.cfi.upper()
+    if cfi:
+        is_fund = cfi[0] in "CD"
+        common = cfi[:2] in ("ES", "ED")
+    else:
+        is_fund = _matches(cfg.etf_name_patterns, asset.name)
+        common = True  # unknown: do not exclude
     return {"etf": is_fund, "leveraged_etf": is_fund and _matches(cfg.leveraged_name_patterns, asset.name),
-            "otc": asset.exchange.upper() == "OTC"}
+            "otc": asset.exchange.upper() == "OTC", "common": common or is_fund}
 
 
 def filter_symbol_lists(asset: AssetInfo, cfg: ScannerConfig) -> FilterResult:
@@ -298,10 +308,13 @@ def filter_asset_type(asset: AssetInfo, cfg: ScannerConfig) -> FilterResult:
     kind = classify_asset(asset, cfg)
     if cfg.exclude_otc and kind["otc"]:
         return FilterResult("asset_type", False, None, "OTC")
+    how = "by CFI" if asset.cfi else "by name"
     if cfg.exclude_leveraged_etf and kind["leveraged_etf"]:
-        return FilterResult("asset_type", False, None, "leveraged ETF (by name)")
+        return FilterResult("asset_type", False, None, f"leveraged ETF ({how})")
     if cfg.exclude_etf and kind["etf"]:
-        return FilterResult("asset_type", False, None, "ETF (by name)")
+        return FilterResult("asset_type", False, None, f"ETF/ETN ({how})")
+    if not kind["common"]:
+        return FilterResult("asset_type", False, None, f"not a common stock or ADR (CFI {asset.cfi})")
     return FilterResult("asset_type", True, None)
 
 

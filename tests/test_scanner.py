@@ -366,3 +366,18 @@ def test_delisted_name_with_old_data_is_excluded():
     stale = dataclasses.replace(td, daily=tuple(b for b in td.daily if b.date < "2026-11-20"))
     res = run_scan(AS_OF, {"GONE": stale}, CFG)
     assert res.excluded["GONE"].startswith("history")
+
+
+@pytest.mark.parametrize("cfi,passes,why", [
+    ("ESVUFR", True, ""),            # common shares
+    ("EDSXFR", True, ""),            # depositary receipt (ADR)
+    ("CEOGEU", False, "ETF/ETN"),    # exchange-traded fund
+    ("DAFNFR", False, "ETF/ETN"),    # debt, e.g. an ETN
+    ("EPNXXR", False, "not a common stock"),  # preferred shares
+    ("RWSNCA", False, "not a common stock"),  # warrant
+])
+def test_asset_type_uses_cfi_when_known(cfi, passes, why):
+    r = filter_asset_type(AssetInfo("X", "", "NASDAQ", cfi=cfi), CFG)
+    assert r.passed is passes and why in r.reason
+    if not passes and cfi.startswith(("C", "D")):
+        assert "by CFI" in r.reason
