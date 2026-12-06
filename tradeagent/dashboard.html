@@ -41,6 +41,8 @@ header h1 { font-size: 18px; font-weight: 600; margin: 0; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
         border: 1px solid var(--border); background: var(--surface-1); font-size: 13px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+select { font: inherit; color: var(--ink); background: var(--surface-1); border: 1px solid var(--border);
+         border-radius: 8px; padding: 5px 8px; }
 button { font: inherit; color: var(--ink); background: var(--surface-1); border: 1px solid var(--border);
          border-radius: 8px; padding: 6px 12px; cursor: pointer; }
 button:hover { background: var(--wash); }
@@ -106,6 +108,8 @@ footer { color: var(--ink-2); font-size: 12px; margin-top: 24px; }
 <div class="viz-root"><div class="wrap">
   <header>
     <h1>tradeagent · <span id="product">…</span></h1>
+    <label class="sub" for="run-select">Run</label>
+    <select id="run-select" aria-label="Run to show"></select>
     <span class="pill" id="status"><span class="dot" id="status-dot"></span><span id="status-text">Connecting…</span></span>
     <span class="sub" id="meta"></span>
     <span class="spacer"></span>
@@ -153,6 +157,7 @@ footer { color: var(--ink-2); font-size: 12px; margin-top: 24px; }
 const TOKEN = "__TOKEN__";
 const RANGES = [["6h", 6 * 3600], ["24h", 86400], ["3d", 3 * 86400], ["All", Infinity]];
 let S = null, V = "", rangeS = 86400, lastOk = 0;
+let RUN = new URLSearchParams(location.hash.slice(1)).get("run") || "";
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(name).trim();
 
@@ -183,6 +188,16 @@ function statusBadge(key, text) {
   return el("span", { class: "badge" }, el("span", { style: `color:var(${color})`, "aria-hidden": "true" }, icon), text || label);
 }
 
+/* ---------- US market hours (approximate: weekdays 09:30-16:00 New York, no holidays) ---------- */
+const NY = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+function nyOpenAt(t) {
+  const parts = Object.fromEntries(NY.formatToParts(new Date(t * 1000)).map((p) => [p.type, p.value]));
+  const m = +parts.hour * 60 + +parts.minute;
+  return !["Sat", "Sun"].includes(parts.weekday) && m >= 570 && m < 960;
+}
+function nextNyOpen(t) { for (let x = Math.ceil(t / 900) * 900, i = 0; i < 700; i++, x += 900) if (nyOpenAt(x)) return x; return null; }
+const isStocks = () => S && S.meta && S.meta.market === "us_equity";
+
 /* ---------- data helpers ---------- */
 function latestBy(arr, key) { const m = new Map(); for (const r of arr) { const k = r[key]; if (!m.has(k) || m.get(k).t <= r.t) m.set(k, r); } return m; }
 function lastStep() { return S && S.steps.length ? S.steps[S.steps.length - 1] : null; }
@@ -195,7 +210,7 @@ function windowStart() {
 /* ---------- polling ---------- */
 async function poll() {
   try {
-    const r = await fetch("/api/state?v=" + encodeURIComponent(V), { cache: "no-store" });
+    const r = await fetch("/api/state?v=" + encodeURIComponent(V) + "&run=" + encodeURIComponent(RUN), { cache: "no-store" });
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     lastOk = Date.now();
@@ -215,7 +230,9 @@ function renderLive() {
   const now = Date.now() / 1000, g = S.meta.granularity_s, st = lastStep();
   const lastT = st ? st.t : (S.decisions.length ? S.decisions[S.decisions.length - 1].t : null);
   let dot = "--ink-2", text = "Waiting for the first candle";
-  if (lastT != null) {
+  if (isStocks() && !nyOpenAt(now)) {
+    dot = "--ink-2"; text = "Market closed" + (lastT != null ? " · last decision " + ago(now - lastT) : "");
+  } else if (lastT != null) {
     const age = now - lastT;
     if (age > 2 * g + 60) { dot = "--critical"; text = "No update for " + ago(age).replace(" ago", "") + " — is the agent running?"; }
     else { dot = "--good"; text = "Running · last decision " + ago(age); }
@@ -258,9 +275,14 @@ function renderLive() {
   if (st && st.kill_latched) rnote = "Kill switch tripped: " + st.kill_reason;
   rt.append(el("div", { class: "note" }, rnote)); tiles.append(rt);
 
-  const next = Math.ceil(now / g) * g + 2;
-  const left = Math.max(0, next - now);
-  tile("Next decision in", `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, "0")}`, "At " + fmtTime(next) + ` · every ${g / 60} min`);
+  if (isStocks() && !nyOpenAt(now)) {
+    const no = nextNyOpen(now);
+    tile("Market", "Closed", no ? "Opens " + fmtDT(no) + " your time (09:30 New York)" : "");
+  } else {
+    const next = Math.ceil(now / g) * g + 2;
+    const left = Math.max(0, next - now);
+    tile("Next decision in", `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, "0")}`, "At " + fmtTime(next) + ` · every ${g / 60} min`);
+  }
 
   const day = new Date(now * 1000).toISOString().slice(0, 10);
   const today = (t) => new Date(t * 1000).toISOString().slice(0, 10) === day;
@@ -377,6 +399,22 @@ function timeTicks(t0, t1) {
   for (let t = Math.ceil((t0 - off) / step) * step + off; t <= t1; t += step) out.push(t);
   return { ticks: out, daily: step >= 86400 };
 }
+/* Stocks: space candles evenly so nights and weekends take no room; tick each session's first candle. */
+function sessionScale(F, times) {
+  const ts = [...new Set(times)].sort((a, b) => a - b), n = Math.max(1, ts.length - 1);
+  const idx = (t) => { let lo = 0, hi = ts.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (ts[m] < t) lo = m + 1; else hi = m; }
+                       return lo > 0 && Math.abs(ts[lo - 1] - t) < Math.abs(ts[lo] - t) ? lo - 1 : lo; };
+  const xs = (t) => F.pad.l + (idx(t) / n) * F.iw;
+  const ticks = []; let lastDay = "";
+  for (const t of ts) { const d = new Date(t * 1000).toDateString(); if (d !== lastDay) { ticks.push(t); lastDay = d; } }
+  const step = Math.ceil(ticks.length / 7);
+  return { xs, ticks: { ticks: ticks.filter((_, i) => i % step === 0), daily: true } };
+}
+function xScale(F, times, ta, tb) {
+  if (isStocks()) return sessionScale(F, times);
+  return { xs: (t) => F.pad.l + ((t - ta) / (tb - ta || 1)) * F.iw, ticks: timeTicks(ta, tb) };
+}
+
 function frame(container, height, padL = 64, padR = 16) {
   const w = Math.max(320, container.clientWidth), pad = { l: padL, r: padR, t: 12, b: 26 };
   const svg = s("svg", { viewBox: `0 0 ${w} ${height}`, height, role: "img" });
@@ -440,8 +478,9 @@ function renderPrice() {
   const padY = (hi - lo) * 0.08 || hi * 0.001; lo -= padY; hi += padY;
   const F = frame(box, 280, 72, b ? 120 : 16);
   const ta = cs[0].ts_close, tb = cs[cs.length - 1].ts_close;
-  const xs = (t) => F.pad.l + ((t - ta) / (tb - ta || 1)) * F.iw, ys = (v) => F.pad.t + (1 - (v - lo) / (hi - lo)) * F.ih;
-  axes(F, xs, ys, timeTicks(ta, tb), niceTicks(lo, hi, 5), (v) => v.toLocaleString("en-US", { maximumFractionDigits: 0 }));
+  const X = xScale(F, cs.map((c) => c.ts_close), ta, tb), xs = X.xs;
+  const ys = (v) => F.pad.t + (1 - (v - lo) / (hi - lo)) * F.ih;
+  axes(F, xs, ys, X.ticks, niceTicks(lo, hi, 5), (v) => v.toLocaleString("en-US", { maximumFractionDigits: hi - lo < 20 ? 2 : 0 }));
   const ink = css("--ink");
   F.svg.append(s("path", { d: cs.map((c, i) => `${i ? "L" : "M"}${xs(c.ts_close).toFixed(1)},${ys(c.close).toFixed(1)}`).join(""), fill: "none", stroke: ink, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
   if (b) {
@@ -485,8 +524,8 @@ function renderProb() {
     if (ds.length < 2) { chart.append(el("div", { class: "empty" }, ds.length ? "One decision so far; the line starts with the second." : waitingText())); continue; }
     const F = frame(chart, 180, 44, 16);
     const ta = ds[0].t, tb = ds[ds.length - 1].t;
-    const xs = (t) => F.pad.l + ((t - ta) / (tb - ta || 1)) * F.iw, ys = (v) => F.pad.t + (1 - v) * F.ih;
-    axes(F, xs, ys, timeTicks(ta, tb), [0, 0.25, 0.5, 0.75, 1], (v) => fmtPct(v));
+    const X = xScale(F, ds.map((d) => d.t), ta, tb), xs = X.xs, ys = (v) => F.pad.t + (1 - v) * F.ih;
+    axes(F, xs, ys, X.ticks, [0, 0.25, 0.5, 0.75, 1], (v) => fmtPct(v));
     F.svg.append(s("line", { x1: F.pad.l, x2: F.w - F.pad.r, y1: ys(thr), y2: ys(thr), stroke: css("--ink-2"), "stroke-width": 1 }));
     F.svg.append(s("text", { x: F.w - F.pad.r, y: ys(thr) - 5, "text-anchor": "end", "font-size": 11, fill: css("--ink-2") }, "fire above " + fmtPct(thr)));
     for (const [key, color] of [["long", css("--long")], ["short", css("--short")]]) {
@@ -507,7 +546,12 @@ function renderProb() {
 }
 
 function waitingText() {
-  const g = S.meta.granularity_s, next = Math.ceil(Date.now() / 1000 / g) * g + 2;
+  const g = S.meta.granularity_s, now = Date.now() / 1000;
+  if (isStocks() && !nyOpenAt(now)) {
+    const no = nextNyOpen(now);
+    return `No decisions yet in ${S.meta.run_dir}. The US market is closed; the first decision comes ${g / 60} min after it opens` + (no ? ` (${fmtDT(no + g)} your time).` : ".");
+  }
+  const next = Math.ceil(now / g) * g + 2;
   return `No decisions yet in ${S.meta.run_dir}. The agent decides when each ${g / 60}-min candle closes; next at ${fmtTime(next)}.`;
 }
 
@@ -544,6 +588,7 @@ function renderSnapshot() {
 function renderAll() {
   $("product").textContent = S.meta.product;
   const dm = S.meta.decider_model ? ` (${S.meta.decider_model})` : "";
+  if (S.meta.run_decider) S.meta.decider = S.meta.run_decider;
   const shd = S.meta.shadows.length ? ` · shadows: ${S.meta.shadows.join(", ")}` : "";
   $("meta").textContent = `paper · decider: ${S.meta.decider}${dm}${shd} · ${S.meta.granularity_s / 60}-min candles · fee ${S.meta.fee_bps} bps`;
   $("run-dir").textContent = S.meta.run_dir;
@@ -560,7 +605,7 @@ function renderRanges() {
 $("kill-btn").onclick = async () => {
   const stop = !(S && S.kill_file);
   if (!stop && !confirm("Allow the agent to open new trades again?")) return;
-  const r = await fetch("/api/kill", { method: "POST", headers: { "Content-Type": "application/json", "X-Dashboard-Token": TOKEN }, body: JSON.stringify({ action: stop ? "stop" : "resume" }) });
+  const r = await fetch("/api/kill", { method: "POST", headers: { "Content-Type": "application/json", "X-Dashboard-Token": TOKEN }, body: JSON.stringify({ action: stop ? "stop" : "resume", run: RUN }) });
   const d = await r.json(); if (S) S.kill_file = d.kill_file; V = ""; poll();
 };
 $("theme-btn").onclick = () => {
@@ -570,7 +615,25 @@ $("theme-btn").onclick = () => {
 };
 if (localStorage.getItem("theme")) document.documentElement.dataset.theme = localStorage.getItem("theme");
 let resizeT; addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => S && (renderPrice(), renderProb()), 150); });
-renderRanges(); poll(); setInterval(poll, 3000); setInterval(renderLive, 1000);
+async function loadRuns() {
+  try {
+    const d = await (await fetch("/api/runs", { cache: "no-store" })).json();
+    const sel = $("run-select"); const cur = sel.value || RUN;
+    sel.replaceChildren(...d.runs.map((r) => {
+      const label = [r.id === "." ? "(this folder)" : r.id, r.product, r.granularity_s ? (r.granularity_s / 60) + " min" : ""].filter(Boolean).join(" · ");
+      return el("option", { value: r.id }, label);
+    }));
+    if (d.runs.some((r) => r.id === cur)) sel.value = cur;
+    else if (d.runs.length) { sel.value = d.runs[0].id; }
+    if (sel.value !== RUN) { RUN = sel.value; V = ""; S = null; poll(); }
+    sel.style.display = d.runs.length > 1 ? "" : "none";
+    $("run-select").previousElementSibling.style.display = sel.style.display;
+  } catch (e) { /* the state poll shows connection problems */ }
+}
+$("run-select").onchange = () => {
+  RUN = $("run-select").value; location.hash = "run=" + encodeURIComponent(RUN); V = ""; S = null; poll();
+};
+renderRanges(); loadRuns().then(poll); setInterval(poll, 3000); setInterval(renderLive, 1000); setInterval(loadRuns, 30000);
 </script>
 </body>
 </html>

@@ -1,4 +1,5 @@
-"""Market data: Coinbase Exchange or Kraken public REST (no key), and CSV replay.
+"""Market data: Coinbase Exchange or Kraken public REST (no key), Alpaca for US stocks (free
+paper-account keys), and CSV replay.
 
 Internal symbols look like "BTC-USD"; each feed maps them to its own pair names.
 
@@ -23,7 +24,7 @@ import csv
 import datetime as dt
 import time
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 from .state_engine import BookSnapshot, Candle, Trade
 
@@ -166,7 +167,156 @@ class KrakenFeed:
         return parse_kraken_ticker(self._get("/Ticker"))
 
 
-FEEDS = {"coinbase": CoinbaseFeed, "kraken": KrakenFeed}
+# ------------------------------------------------------------------ Alpaca (US stocks)
+# Endpoint paths, query names, response keys and auth headers follow Alpaca's official Python SDK
+# (alpaca-py 0.45: data/historical/stock.py, data/mappings.py, common/rest.py, trading/models.py).
+ALPACA_DATA = "https://data.alpaca.markets/v2"
+ALPACA_PAPER = "https://paper-api.alpaca.markets/v2"
+ALPACA_TIMEFRAMES = {60: "1Min", 300: "5Min", 900: "15Min", 1800: "30Min", 3600: "1Hour"}
+US_OPEN_MIN, US_CLOSE_MIN = 9 * 60 + 30, 16 * 60  # regular session, minutes after midnight New York time
+
+
+def _ny():
+    from zoneinfo import ZoneInfo
+
+    return ZoneInfo("America/New_York")  # on Windows this needs the 'tzdata' package
+
+
+def in_us_regular_session(ts_open: int, granularity_s: int) -> bool:
+    """True when the whole candle lies inside 09:30-16:00 New York time on a weekday."""
+    import datetime as dt
+
+    t = dt.datetime.fromtimestamp(ts_open, tz=_ny())
+    start = t.hour * 60 + t.minute
+    return t.weekday() < 5 and start >= US_OPEN_MIN and start + granularity_s / 60 <= US_CLOSE_MIN
+
+
+def approx_us_session(ts: float) -> dict:
+    """Regular-session status from the clock alone (no holidays or early closes): a fallback for
+    when Alpaca's market clock cannot be reached."""
+    import datetime as dt
+
+    t = dt.datetime.fromtimestamp(ts, tz=_ny())
+    m = t.hour * 60 + t.minute + t.second / 60
+    is_open = t.weekday() < 5 and US_OPEN_MIN <= m < US_CLOSE_MIN
+    return {"is_open": is_open, "minutes_to_close": (US_CLOSE_MIN - m) if is_open else None,
+            "next_open": None, "next_close": None, "approximate": True}
+
+
+def parse_alpaca_bars(payload: dict, symbol: str, granularity_s: int, regular_only: bool = True) -> List[Candle]:
+    from .config import parse_utc
+
+    rows = (payload.get("bars") or {}).get(symbol) or []
+    out = []
+    for b in rows:
+        t = parse_utc(b["t"])  # bar start
+        if regular_only and not in_us_regular_session(t, granularity_s):
+            continue
+        out.append(Candle(t, t + granularity_s, float(b["o"]), float(b["h"]), float(b["l"]), float(b["c"]),
+                          float(b["v"])))
+    return sorted(out, key=lambda c: c.ts_open)
+
+
+def parse_alpaca_quote(payload: dict, symbol: str, received_ts: int) -> Optional[BookSnapshot]:
+    q = (payload.get("quotes") or {}).get(symbol)
+    if not q or not q.get("bp") or not q.get("ap"):
+        return None  # no two-sided quote (market closed or no IEX quote)
+    return BookSnapshot(received_ts, ((float(q["bp"]), float(q.get("bs") or 0)),),
+                        ((float(q["ap"]), float(q.get("as") or 0)),))
+
+
+def parse_alpaca_trades(payload: dict, symbol: str) -> List[Trade]:
+    """Stock trade prints carry no aggressor side, so it is estimated with the tick rule:
+    a trade above the previous price counts as a buy, below as a sell, equal keeps the last side."""
+    from .config import parse_utc
+
+    rows = sorted((payload.get("trades") or {}).get(symbol) or [], key=lambda r: r["t"])
+    out, last_px, side = [], None, None
+    for r in rows:
+        px = float(r["p"])
+        if last_px is not None and px != last_px:
+            side = "buy" if px > last_px else "sell"
+        last_px = px
+        if side is not None:
+            out.append(Trade(parse_utc(r["t"]), px, float(r["s"]), side))
+    return out
+
+
+def parse_alpaca_latest_trade(payload: dict, symbol: str) -> float:
+    return float(payload["trades"][symbol]["p"])
+
+
+class AlpacaFeed:
+    """US stocks from Alpaca's free market data plan (IEX feed). Keys from a free paper account:
+    APCA_API_KEY_ID and APCA_API_SECRET_KEY. Only regular-session candles are returned."""
+
+    def __init__(self, product: str, granularity_s: int = 900, timeout_s: float = 10.0):
+        import os
+
+        import requests
+
+        if granularity_s not in ALPACA_TIMEFRAMES:
+            raise ValueError(f"Alpaca candle sizes: {sorted(ALPACA_TIMEFRAMES)} seconds, got {granularity_s}")
+        key, secret = os.environ.get("APCA_API_KEY_ID"), os.environ.get("APCA_API_SECRET_KEY")
+        if not key or not secret:
+            raise ValueError("set APCA_API_KEY_ID and APCA_API_SECRET_KEY (from a free Alpaca paper account)")
+        self.product = product.upper()
+        self.granularity_s = granularity_s
+        self.timeout_s = timeout_s
+        self.session = requests.Session()
+        self.session.headers.update({"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret})
+
+    def _get(self, url: str, **params):
+        r = self.session.get(url, params=params, timeout=self.timeout_s)
+        if r.status_code in (401, 403):
+            raise ValueError(f"Alpaca refused the keys (HTTP {r.status_code}): {r.text[:200]}")
+        r.raise_for_status()
+        return r.json()
+
+    def _iso(self, ts: float) -> str:
+        import datetime as dt
+
+        return dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def candles(self) -> List[Candle]:
+        per_day = max(1, int(6.5 * 3600 // self.granularity_s))
+        days = int(320 / per_day * 7 / 5) + 6  # ~320 regular-session candles, weekends included
+        params = dict(symbols=self.product, timeframe=ALPACA_TIMEFRAMES[self.granularity_s], feed="iex",
+                      start=self._iso(time.time() - days * 86400), limit=10000, adjustment="raw")
+        merged: dict = {"bars": {self.product: []}}
+        for _ in range(10):  # pagination
+            page = self._get(f"{ALPACA_DATA}/stocks/bars", **params)
+            merged["bars"][self.product] += (page.get("bars") or {}).get(self.product) or []
+            if not page.get("next_page_token"):
+                break
+            params["page_token"] = page["next_page_token"]
+        return parse_alpaca_bars(merged, self.product, self.granularity_s)
+
+    def book(self) -> Optional[BookSnapshot]:
+        payload = self._get(f"{ALPACA_DATA}/stocks/quotes/latest", symbols=self.product, feed="iex")
+        return parse_alpaca_quote(payload, self.product, int(time.time()))
+
+    def trades(self) -> List[Trade]:
+        payload = self._get(f"{ALPACA_DATA}/stocks/trades", symbols=self.product, feed="iex", limit=10000,
+                            start=self._iso(time.time() - 5 * self.granularity_s))
+        return parse_alpaca_trades(payload, self.product)
+
+    def ticker(self) -> float:
+        return parse_alpaca_latest_trade(
+            self._get(f"{ALPACA_DATA}/stocks/trades/latest", symbols=self.product, feed="iex"), self.product)
+
+    def clock(self) -> dict:
+        """{"is_open": bool, "minutes_to_close": float or None, "next_open": iso, "next_close": iso}"""
+        from .config import parse_utc
+
+        c = self._get(f"{ALPACA_PAPER}/clock")
+        now = parse_utc(c["timestamp"])
+        mtc = (parse_utc(c["next_close"]) - now) / 60 if c.get("is_open") else None
+        return {"is_open": bool(c.get("is_open")), "minutes_to_close": mtc,
+                "next_open": c.get("next_open"), "next_close": c.get("next_close")}
+
+
+FEEDS = {"coinbase": CoinbaseFeed, "kraken": KrakenFeed, "alpaca": AlpacaFeed}
 
 
 def read_candles_csv(path: str | Path, granularity_s: int = 60) -> List[Candle]:

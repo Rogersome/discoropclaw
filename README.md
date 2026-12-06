@@ -19,7 +19,7 @@ Two things live here:
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                                   # 111 tests, offline
+python -m pytest -q                                   # 133 tests, offline
 
 # End-to-end on synthetic data (plumbing only; says nothing about edge)
 python -m tradeagent replay --synthetic 4000 --no-brain --run-dir runs/demo
@@ -65,6 +65,39 @@ The dashboard only reads the journal. It listens on `127.0.0.1` only, and the st
 needs a token that is embedded in the page, so other websites cannot press it. To watch decisions
 more often, run the agent with `--granularity 60` and its own `--run-dir`: setup horizons are
 counted in candles, so a shorter candle also shortens every horizon.
+
+## US stocks (SPY and QQQ)
+
+The same agent trades US stocks with data from [Alpaca](https://alpaca.markets)'s free plan
+(the IEX feed). It needs keys from a free paper-trading account; a paper-only account needs just an
+email address. Set them as user environment variables `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`.
+
+```bash
+python -m tradeagent paper --product SPY,QQQ --exchange alpaca \
+    --config config/agent_us.json --setups config/setups_us.json --run-dir runs/us
+```
+
+- **One process, several symbols:** each symbol gets its own folder (`runs/us/SPY`, `runs/us/QQQ`)
+  with its own paper account, risk limits and journal.
+- **Regular session only:** decisions happen only on 09:30-16:00 New York candles. Outside those
+  hours the agent waits without calling the model, so there is no cost overnight or at weekends.
+- **Time exits count trading candles**, so a 16-candle horizon is 4 trading hours even across a
+  night. Overnight gaps can jump past a stop; the paper fill then happens at the next open.
+- **No new positions in the last 15 minutes** before the close (`entry_cutoff_minutes`), and none
+  inside `blackouts` (the Fed decision and Broadcom earnings on Dec 9 are preset in
+  `config/agent_us.json`).
+- **Costs:** about 0.5 bps fees and 1 bp slippage per side, plus the quoted spread. This is far
+  below crypto's ~42 bps, which is why stocks may be the fairer test of whether the model has an edge.
+- **Order flow** for stocks is estimated from price upticks and downticks, because trade prints
+  carry no buy/sell side.
+- Research: `research/2026-12-06-us-equities.md`.
+
+## One dashboard for every run
+
+`python -m tradeagent ui --run-dir runs` finds every run under `runs/` (for example `opus`,
+`opus-1h`, `us/SPY`, `us/QQQ`) and shows a selector. Each run's `run_meta.json`, written when the
+agent starts, tells the dashboard and the review which config, setups and data source the run used.
+For runs started before `run_meta.json` existed, add `--exchange kraken` for their live price.
 
 ## How a candle is handled
 
@@ -188,10 +221,11 @@ looks profitable.
 
 ```
 tradeagent/   config, schema, state_engine, decider, policy, risk, broker, escalation,
-              loop, journal, review, data (Coinbase, Kraken, CSV), synth, cli,
+              loop, journal, review, data (Coinbase, Kraken, Alpaca, CSV), synth, cli,
               dashboard (.py server + .html page)
-tests/        one test file per module (111 tests)
-config/       agent.json (limits), setups.json (finalists), calibration.json (after approval)
+tests/        one test file per module (133 tests)
+config/       agent.json + setups.json (crypto), agent_us.json + setups_us.json (US stocks),
+              calibration.json (after approval)
 research/     dated market research behind the setups
 docs/SPEC.md  spec, architecture, build plan, live gate
 bot.py        legacy RSI → Discord alert script

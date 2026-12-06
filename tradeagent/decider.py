@@ -212,7 +212,8 @@ PRICES_PER_MTOK = {  # USD (input, output); output includes thinking tokens
     "claude-haiku-5-5": (0.10, 0.50),
 }
 
-CLAUDE_SYSTEM = """You score trading setups for a crypto paper-trading system, once per closed candle. \
+CLAUDE_SYSTEM = """You score trading setups for a paper-trading system (crypto or US stocks), once per \
+closed candle. \
 You only estimate probabilities. Code decides whether to trade, sizes positions, and enforces hard \
 risk limits you cannot change, so give your honest estimate, not a recommendation.
 
@@ -233,7 +234,7 @@ clearly imprudent.
 - rationale: at most 40 words, citing the specific numbers you relied on.
 
 Calibration matters more than anything else. Your direction probabilities are scored against what \
-actually happens and used for position sizing. Short-horizon crypto price direction is close to a \
+actually happens and used for position sizing. Short-horizon price direction is close to a \
 random walk, so start from the reference probabilities and move away from them only for a concrete \
 reason you can see in the state. Most of the time the honest answer is close to the reference. \
 Each group of probabilities must sum to 1.
@@ -247,8 +248,10 @@ highest high of the last 240 candles; volz last candle volume z-score; spr_bps b
 points; imb order book imbalance in the top 10 levels (+1 all bids, -1 all asks); dep10 quote-currency \
 depth within 10 bps of mid; flow taker buy minus sell volume over 5 candles divided by the total; ntr \
 trade count in that window; pos position notional as a fraction of equity (+ long, - short); upnl \
-unrealized P&L / equity; ddeq equity drawdown from peak; day P&L since the UTC day began. \
-"na" means not available."""
+unrealized P&L / equity; ddeq equity drawdown from peak; day P&L since the UTC day began; \
+session (US stocks) whether the regular session is open; min_to_close minutes until the regular close. \
+For US stocks, flow is estimated from price upticks and downticks (trade prints carry no side), and the \
+book is the top of the IEX quote only. "na" means not available."""
 
 
 def _probs_schema(options: Sequence[str]) -> dict:
@@ -276,18 +279,22 @@ def claude_output_schema(setups: Sequence[SetupSpec]) -> dict:
             "required": ["setups"], "additionalProperties": False}
 
 
-def claude_user_message(snapshot: Snapshot, setups: Sequence[SetupSpec], granularity_s: int) -> str:
+def claude_user_message(snapshot: Snapshot, setups: Sequence[SetupSpec], granularity_s: int,
+                        market: str = "crypto") -> str:
     when = dt.datetime.fromtimestamp(snapshot.t, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    lines = [f"Decision time: {when}. Candle size: {granularity_s // 60} min. Symbol: {snapshot.symbol}.",
+    venue = ("US stock, regular session 09:30-16:00 New York only; candles do not run overnight, so a "
+             "horizon can span the overnight gap") if market == "us_equity" else "crypto, trades 24/7"
+    lines = [f"Decision time: {when}. Candle size: {granularity_s // 60} min. Symbol: {snapshot.symbol} ({venue}).",
              "", f"Market state: {snapshot.render()}", "", "Score each setup below, one entry per setup.", ""]
     for i, st in enumerate(setups, 1):
         b = st.barrier_k * snapshot.sig1 * math.sqrt(st.horizon_candles)
         up, dn = snapshot.price * math.exp(b), snapshot.price * math.exp(-b)
         p_n = p_no_barrier_hit(st.barrier_k)
         hours = st.horizon_candles * granularity_s / 3600
+        span = f"{hours:g} trading hours" if market == "us_equity" else f"{hours:g} h"
         lines += [
             f"{i}. {st.name} (trades {', '.join(d.value for d in st.allowed_directions)} only)",
-            f"   Horizon {st.horizon_candles} candles ({hours:g} h). Barriers at +/-{b:.2%}: "
+            f"   Horizon {st.horizon_candles} candles ({span}). Barriers at +/-{b:.2%}: "
             f"upper {up:,.2f}, lower {dn:,.2f}.",
             f"   Random-walk reference: neither {p_n:.0%}, long first {(1 - p_n) / 2:.0%}, "
             f"short first {(1 - p_n) / 2:.0%}.",
@@ -347,6 +354,7 @@ class ClaudeDecider:
     effort: str = "medium"
     timeout_s: float = 180.0
     granularity_s: int = 900
+    market: str = "crypto"
     name: str = "claude"
     last_meta: dict = field(default_factory=dict)
     _client: object = None
@@ -373,7 +381,8 @@ class ClaudeDecider:
                 system=CLAUDE_SYSTEM,
                 output_config={"effort": self.effort,
                                "format": {"type": "json_schema", "schema": claude_output_schema(setups)}},
-                messages=[{"role": "user", "content": claude_user_message(snapshot, setups, self.granularity_s)}],
+                messages=[{"role": "user", "content": claude_user_message(snapshot, setups, self.granularity_s,
+                                                                          self.market)}],
             )
         except Exception as e:  # auth, network, rate limit, server: no decision this candle
             raise DeciderError(f"Claude call failed: {type(e).__name__}: {e}") from e

@@ -5,6 +5,7 @@ setups would fire on the same candle, the first in config order wins.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Sequence
@@ -29,7 +30,8 @@ class Bracket:
     entry_px: float
     tp: float
     sl: float
-    expiry_ts: int
+    expiry_ts: int  # approximate, for display; the time exit counts candles (markets can close)
+    horizon_candles: int = 0
 
 
 @dataclass
@@ -48,6 +50,8 @@ class Agent:
     journaled_candle_ts: Optional[int] = None
     shadows: Sequence[Decider] = ()  # scored and journaled on every candle; never trade
     exec_price_fn: Optional[Callable[[], float]] = None  # fresh price for entry fills (paper)
+    session: Optional[dict] = None  # us_equity: {"is_open": bool, "minutes_to_close": float} from the runner
+    last_decided_close: Optional[int] = None
 
     def __post_init__(self):
         self.setups = [s for s in self.setups if s.enabled and s.symbol == self.symbol]
@@ -97,9 +101,11 @@ class Agent:
         b = self.bracket
         if b is None:
             return
+        held = 0
         for c in sorted(candles, key=lambda c: c.ts_open):
             if c.ts_open < b.entry_ts or c.ts_close > now:
                 continue
+            held += 1
             if b.direction == Direction.LONG:
                 if c.low <= b.sl:  # stop checked first: if both hit inside one candle, assume the worse
                     self._close_bracket(c.ts_close, min(c.open, b.sl), "stop", spread_bps)
@@ -112,7 +118,7 @@ class Agent:
                     self._close_bracket(c.ts_close, b.tp, "target", spread_bps)
             if self.bracket is None:
                 return
-            if c.ts_close >= b.expiry_ts:
+            if (b.horizon_candles and held >= b.horizon_candles) or (not b.horizon_candles and c.ts_close >= b.expiry_ts):
                 self._close_bracket(c.ts_close, c.close, "time", spread_bps)
                 return
 
@@ -159,6 +165,15 @@ class Agent:
         except NotEnoughData as e:
             rec["skip"] = str(e)
             return rec
+        if self.cfg.market == "us_equity" and self.session is not None:
+            mtc = self.session.get("minutes_to_close")
+            snap = dataclasses.replace(snap, extras={
+                "session": "open" if self.session.get("is_open") else "closed",
+                "min_to_close": "na" if mtc is None else int(mtc)})
+        self.last_decided_close = snap.last_close_ts
+        block = self._entry_block(now)
+        if block:
+            rec["entry_block"] = block
         price, spread = snap.price, snap.spread_bps
         equity = self.broker.equity({self.symbol: price})
         self.broker.risk.update(now, equity)
@@ -210,7 +225,7 @@ class Agent:
             if d is None:
                 continue
             g = evaluate_entry(d, setup, det_risk, snap.sig1, spread, self.cfg.gate, self.cfg.costs,
-                               self.calibrator)
+                               self.calibrator, blocked_by=block)
             entry = {"t": now, "setup": setup.name, "price": price, "sig1": snap.sig1,
                      "horizon": setup.horizon_candles, "barrier_k": setup.barrier_k,
                      "raw_direction_probs": d.direction_probs,
@@ -251,12 +266,31 @@ class Agent:
                             setup=setup.name, direction=g.direction, entry_ts=anchor, entry_px=fill.price,
                             tp=price * math.exp(sign * g.barrier), sl=price * math.exp(-sign * g.barrier),
                             expiry_ts=anchor + setup.horizon_candles * self.cfg.granularity_s,
+                            horizon_candles=setup.horizon_candles,
                         )
             self.journal.write("decisions", entry)
             gates.append({"setup": setup.name, "fire": g.fire, "reasons": g.reasons})
         rec["gates"] = gates
         rec["rejected_orders"] = len(self.broker.rejected)
         return rec
+
+    def has_new_candle(self, candles: Sequence[Candle], now: int) -> bool:
+        """False when no candle has closed since the last decision (market closed, feed lagging):
+        the runner then skips the cycle instead of paying for a decision on stale data."""
+        closed = [c.ts_close for c in candles if c.ts_close <= now]
+        return bool(closed) and (self.last_decided_close is None or max(closed) > self.last_decided_close)
+
+    def _entry_block(self, now: int) -> Optional[str]:
+        label = self.cfg.blackout_at(now)
+        if label:
+            return f"event blackout: {label}"
+        if self.cfg.market == "us_equity" and self.session is not None:
+            if not self.session.get("is_open", True):
+                return "market closed"
+            mtc = self.session.get("minutes_to_close")
+            if mtc is not None and mtc < self.cfg.entry_cutoff_minutes:
+                return f"{mtc:.0f} min to the close (no new positions in the last {self.cfg.entry_cutoff_minutes})"
+        return None
 
     def _brain_cost(self, v) -> float:
         if v.source != "brain":

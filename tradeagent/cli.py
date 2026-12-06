@@ -4,6 +4,8 @@
     python -m tradeagent replay --candles data/btc_1m.csv --run-dir runs/btc
     python -m tradeagent paper --product BTC-USD --run-dir runs/paper
     python -m tradeagent paper --product BTC-USD --exchange kraken --run-dir runs/paper
+    python -m tradeagent paper --product SPY,QQQ --exchange alpaca --config config/agent_us.json \\
+        --setups config/setups_us.json --run-dir runs/us
     python -m tradeagent ui --run-dir runs/paper --exchange kraken
     python -m tradeagent review --run-dir runs/paper
     python -m tradeagent approve --proposal runs/paper/review/proposal-2026-12-06.json --note "looks right"
@@ -71,20 +73,20 @@ def save_risk(risk: RiskLayer, run_dir: Path) -> None:
 def make_decider(kind: str, cfg: AgentConfig):
     d = cfg.decider
     if kind == "claude":
-        return ClaudeDecider(d.claude_model, d.claude_effort, d.claude_timeout_s, cfg.granularity_s)
+        return ClaudeDecider(d.claude_model, d.claude_effort, d.claude_timeout_s, cfg.granularity_s, cfg.market)
     if kind == "jev":
         return JevDecider(d.jev_url, d.jev_model, d.timeout_s)
     return HeuristicDecider()
 
 
-def build_agent(args, symbol: str, offline: bool = False) -> Agent:
+def build_agent(args, symbol: str, offline: bool = False, run_dir: Path = None) -> Agent:
     cfg = AgentConfig.load(args.config)
     if getattr(args, "granularity", None):
         cfg = dataclasses.replace(cfg, granularity_s=args.granularity)
     if getattr(args, "decider", None):
         cfg = dataclasses.replace(cfg, decider=dataclasses.replace(cfg.decider, kind=args.decider))
     setups = load_setups(args.setups)
-    run_dir = Path(args.run_dir)
+    run_dir = Path(run_dir or args.run_dir)
     shadows = []
     if offline:
         decider = HeuristicDecider()
@@ -163,47 +165,116 @@ def cmd_replay(args) -> int:
     return 0
 
 
-def cmd_paper(args) -> int:
-    from .data import FEEDS
+def write_run_meta(run_dir: Path, agent: Agent, args, product: str) -> None:
+    """Describe the run for the dashboard and the review (config, setups, data source, models)."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "product": product, "exchange": args.exchange, "market": agent.cfg.market,
+        "granularity_s": agent.cfg.granularity_s,
+        "config": agent.cfg.to_dict(),
+        "setups": [st.model_dump(mode="json") for st in agent.setups],
+        "decider": agent.decider.name,
+        "decider_model": getattr(agent.decider, "model", ""),
+        "shadows": [sd.name for sd in agent.shadows],
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    agent = build_agent(args, args.product)
-    if not agent.setups:
-        print(f"No enabled setups for {args.product}", file=sys.stderr)
-        return 2
-    feed = FEEDS[args.exchange](args.product, agent.cfg.granularity_s)
-    g = agent.cfg.granularity_s
+
+def read_run_meta(run_dir: Path):
+    p = Path(run_dir) / "run_meta.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+ALPACA_HINT = """\
+Alpaca needs keys from a free paper-trading account (https://app.alpaca.markets/signup):
+set APCA_API_KEY_ID and APCA_API_SECRET_KEY as user environment variables, then open a new window."""
+
+
+def cmd_paper(args) -> int:
+    from .data import FEEDS, approx_us_session
+
+    products = [p.strip() for p in args.product.split(",") if p.strip()]
+    if args.exchange == "alpaca":
+        products = [p.upper() for p in products]
+    base = Path(args.run_dir)
     name = args.exchange.capitalize()
-    # Fail fast: check the data feed now rather than after the first candle closes.
-    try:
-        n = len(feed.candles())
-    except Exception as e:
-        print(f"Cannot reach {name}: {e}", file=sys.stderr)
-        if "CERTIFICATE_VERIFY_FAILED" in str(e) or "SSLCertVerificationError" in str(e):
-            print(SSL_HINT, file=sys.stderr)
-        return 1
-    print(f"{name} OK: {n} candles received.")
-    agent.exec_price_fn = feed.ticker  # paper entries fill at the price after the decision, not before
-    if not isinstance(agent.decider, HeuristicDecider):
-        if not preflight_decision(agent, feed, args.product):
+    runs = []
+    for product in products:
+        run_dir = base / product if len(products) > 1 else base
+        agent = build_agent(args, product, run_dir=run_dir)
+        if not agent.setups:
+            print(f"No enabled setups for {product} in {args.setups}", file=sys.stderr)
+            return 2
+        if agent.cfg.market == "us_equity" and args.exchange != "alpaca":
+            print("This config is for US stocks (market: us_equity): use --exchange alpaca", file=sys.stderr)
+            return 2
+        # Fail fast: check the data feed now rather than after the first candle closes.
+        try:
+            feed = FEEDS[args.exchange](product, agent.cfg.granularity_s)
+            n = len(feed.candles())
+        except Exception as e:
+            print(f"Cannot reach {name} for {product}: {e}", file=sys.stderr)
+            if "CERTIFICATE_VERIFY_FAILED" in str(e) or "SSLCertVerificationError" in str(e):
+                print(SSL_HINT, file=sys.stderr)
+            if args.exchange == "alpaca":
+                print(ALPACA_HINT, file=sys.stderr)
             return 1
-    else:
-        print("Decider: offline heuristic (no edge; plumbing only).")
-    if agent.shadows:
-        print("Shadow models (scored, never trade): " + ", ".join(sd.name for sd in agent.shadows))
-    print(f"Paper trading {args.product} every {g}s. Create {Path(args.run_dir) / 'KILL'} to stop adding risk.")
+        print(f"{name} OK for {product}: {n} candles received.")
+        agent.exec_price_fn = feed.ticker  # paper entries fill at the price after the decision, not before
+        write_run_meta(run_dir, agent, args, product)
+        runs.append((agent, feed, run_dir))
+
+    for agent, feed, _ in runs:
+        if agent.cfg.market == "us_equity":
+            agent.session = _session(feed, approx_us_session)
+        if not isinstance(agent.decider, HeuristicDecider):
+            if not preflight_decision(agent, feed, agent.symbol):
+                return 1
+        else:
+            print("Decider: offline heuristic (no edge; plumbing only).")
+    first = runs[0][0]
+    if first.shadows:
+        print("Shadow models (scored, never trade): " + ", ".join(sd.name for sd in first.shadows))
+    g = first.cfg.granularity_s
+    kills = ", ".join(str(rd / "KILL") for _, _, rd in runs)
+    print(f"Paper trading {', '.join(products)} every {g}s. Create {kills} to stop adding risk.")
+    if first.cfg.market == "us_equity":
+        print("US stocks: decisions only on regular-session candles (09:30-16:00 New York); "
+              "the agent waits quietly while the market is closed.")
+    waiting = {}
     while True:
         now = time.time()
         time.sleep(g - (now % g) + 2)  # 2s after the candle closes, to let the exchange publish it
-        try:
-            candles, book, trades = feed.candles(), feed.book(), feed.trades()
-        except Exception as e:  # network: skip the candle, barriers are re-checked next time
-            print(f"data error: {e}", file=sys.stderr)
-            continue
-        rec = agent.on_candle(int(time.time()), candles, book, trades)
-        save_risk(agent.broker.risk, Path(args.run_dir))
-        print(summary_line(rec), flush=True)
-        if args.max_candles and agent.candle_index >= args.max_candles:
+        for agent, feed, run_dir in runs:
+            try:
+                candles = feed.candles()
+                if agent.cfg.market == "us_equity":
+                    agent.session = _session(feed, approx_us_session)
+                now_i = int(time.time())
+                if not agent.has_new_candle(candles, now_i):
+                    if not waiting.get(agent.symbol):
+                        print(f"{time.strftime('%H:%M')} {agent.symbol}: no new candle (market closed?); waiting",
+                              flush=True)
+                        waiting[agent.symbol] = True
+                    continue
+                waiting[agent.symbol] = False
+                book, trades = feed.book(), feed.trades()
+            except Exception as e:  # network: skip the candle, barriers are re-checked next time
+                print(f"{agent.symbol} data error: {e}", file=sys.stderr)
+                continue
+            rec = agent.on_candle(now_i, candles, book, trades)
+            save_risk(agent.broker.risk, run_dir)
+            print((f"{agent.symbol} " if len(runs) > 1 else "") + summary_line(rec), flush=True)
+        if args.max_candles and first.candle_index >= args.max_candles:
             return 0
+
+
+def _session(feed, fallback) -> dict:
+    try:
+        return feed.clock()
+    except Exception:
+        return fallback(time.time())  # weekday hours only: holidays are not known offline
 
 
 def preflight_decision(agent: Agent, feed, product: str) -> bool:
@@ -239,26 +310,18 @@ def preflight_decision(agent: Agent, feed, product: str) -> bool:
 
 
 def cmd_ui(args) -> int:
-    from .dashboard import DashboardData, Ticker, serve
+    from .dashboard import RunCatalog, serve
     from .data import FEEDS
 
     cfg = AgentConfig.load(args.config)
-    run_dir = Path(args.run_dir)
-    steps = run_dir / "journal" / "steps.jsonl"
     if args.granularity:
         cfg = dataclasses.replace(cfg, granularity_s=args.granularity)
-    elif steps.exists():  # follow whatever candle size the agent in this run directory uses
-        from .dashboard import tail_jsonl
-
-        last = tail_jsonl(steps, 1)
-        if last and last[0].get("granularity_s"):
-            cfg = dataclasses.replace(cfg, granularity_s=int(last[0]["granularity_s"]))
-    ticker = None
-    if args.exchange != "none":
-        ticker = Ticker(FEEDS[args.exchange](args.product, 60 if args.exchange == "coinbase" else 900))
-    data = DashboardData(run_dir, cfg, load_setups(args.setups), args.product,
-                         None if args.exchange == "none" else args.exchange.capitalize(), ticker)
-    serve(data, args.port, not args.no_browser)
+    catalog = RunCatalog(
+        Path(args.run_dir), cfg, load_setups(args.setups), args.product,
+        None if args.exchange == "none" else args.exchange,
+        feed_factory=lambda ex, product, g: FEEDS[ex](product, g),
+    )
+    serve(catalog, args.port, not args.no_browser)
     return 0
 
 
@@ -266,8 +329,13 @@ def cmd_review(args) -> int:
     from .review import what_if_markdown
 
     run_dir = Path(args.run_dir)
-    cfg = AgentConfig.load(args.config)
-    allowed = {s.name: [d.value for d in s.allowed_directions] for s in load_setups(args.setups)}
+    meta = read_run_meta(run_dir)
+    if meta:  # the config and setups this run actually used
+        cfg = AgentConfig.from_dict(meta["config"])
+        allowed = {s["name"]: s["allowed_directions"] for s in meta["setups"]}
+    else:
+        cfg = AgentConfig.load(args.config)
+        allowed = {s.name: [d.value for d in s.allowed_directions] for s in load_setups(args.setups)}
     rt_cost = 2 * (cfg.costs.taker_fee_bps + cfg.costs.slippage_bps) / 1e4
     result = run_review(Journal(run_dir / "journal"), args.min_resolved, allowed, rt_cost,
                         cfg.gate.min_direction_prob, cfg.gate.min_setup_quality)
@@ -349,9 +417,10 @@ def main(argv=None) -> int:
 
     pp = sub.add_parser("paper")
     common(pp, "runs/paper")
-    pp.add_argument("--product", default="BTC-USD")
-    pp.add_argument("--exchange", choices=["coinbase", "kraken"], default="coinbase",
-                    help="public market data source (no account or key needed)")
+    pp.add_argument("--product", default="BTC-USD",
+                    help="symbol, or several separated by commas (each gets its own folder in --run-dir)")
+    pp.add_argument("--exchange", choices=["coinbase", "kraken", "alpaca"], default="coinbase",
+                    help="market data: coinbase or kraken (crypto, no key) or alpaca (US stocks, free paper keys)")
     pp.add_argument("--max-candles", type=int, default=0)
     pp.add_argument("--decider", choices=["claude", "heuristic", "jev"],
                     help="override the decider that drives trades (default from config)")
@@ -361,12 +430,13 @@ def main(argv=None) -> int:
     pp.set_defaults(fn=cmd_paper)
 
     ui = sub.add_parser("ui", help="live dashboard in your browser")
-    ui.add_argument("--run-dir", default="runs/paper")
+    ui.add_argument("--run-dir", default="runs",
+                    help="a run folder, or a folder of runs (shows a selector); default: runs")
     ui.add_argument("--config", default=str(ROOT / "config" / "agent.json"))
     ui.add_argument("--setups", default=str(ROOT / "config" / "setups.json"))
     ui.add_argument("--product", default="BTC-USD")
-    ui.add_argument("--exchange", choices=["none", "coinbase", "kraken"], default="none",
-                    help="show a live price from this exchange (display only)")
+    ui.add_argument("--exchange", choices=["none", "coinbase", "kraken", "alpaca"], default="none",
+                    help="live price for runs started before run_meta.json existed (newer runs know their own)")
     ui.add_argument("--granularity", type=int, default=0, help="override; normally read from the run")
     ui.add_argument("--port", type=int, default=8765)
     ui.add_argument("--no-browser", action="store_true")

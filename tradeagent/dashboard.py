@@ -1,6 +1,6 @@
 """Local real-time dashboard for a running agent.
 
-    python -m tradeagent ui --run-dir runs/paper --exchange kraken
+    python -m tradeagent ui --run-dir runs     # every run under runs/, with a selector
 
 It reads the journal the agent writes (it never places orders) and serves one page on
 http://127.0.0.1:<port>. The only thing it can change is the KILL file, which stops new risk;
@@ -8,6 +8,7 @@ that needs a token embedded in the served page, so another website cannot trigge
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import secrets
 import threading
@@ -17,7 +18,8 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, Dict, List, Optional
+from urllib.parse import unquote
 
 from .config import AgentConfig
 from .schema import SetupSpec
@@ -68,7 +70,8 @@ class Ticker:
     _stop: threading.Event = field(default_factory=threading.Event)
 
     def start(self) -> None:
-        threading.Thread(target=self._run, daemon=True).start()
+        if self.feed is not None:
+            threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -87,6 +90,7 @@ class DashboardData:
     product: str
     exchange: Optional[str] = None
     ticker: Optional[Ticker] = None
+    run_meta: Optional[dict] = None
 
     @property
     def journal_dir(self) -> Path:
@@ -123,6 +127,8 @@ class DashboardData:
             "meta": {
                 "run_dir": str(self.run_dir),
                 "product": self.product,
+                "market": self.cfg.market,
+                "exchange": self.exchange,
                 "granularity_s": self.cfg.granularity_s,
                 "gate": {"min_setup_quality": self.cfg.gate.min_setup_quality,
                          "min_direction_prob": self.cfg.gate.min_direction_prob,
@@ -134,6 +140,9 @@ class DashboardData:
                 "fee_bps": self.cfg.costs.taker_fee_bps,
                 "decider": self.cfg.decider.kind,
                 "decider_model": self.cfg.decider.claude_model if self.cfg.decider.kind == "claude" else "",
+                **({"run_decider": self.run_meta.get("decider"),
+                    "decider_model": self.run_meta.get("decider_model", ""),
+                    "shadows": self.run_meta.get("shadows", [])} if self.run_meta else {}),
                 "shadows": list(self.cfg.decider.shadows),
                 "setups": [s.model_dump(mode="json") for s in self.setups
                            if s.enabled and s.symbol == self.product],
@@ -152,8 +161,86 @@ class DashboardData:
         return self.kill_file.exists()
 
 
-def make_handler(data: DashboardData, token: str):
+def _run_meta(run_dir: Path) -> Optional[dict]:
+    p = run_dir / "run_meta.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+@dataclass
+class RunCatalog:
+    """Every run folder under `root` (the root itself, or up to two levels below it) that has a
+    journal. Each run is described by its run_meta.json; older runs fall back to the CLI defaults."""
+
+    root: Path
+    default_cfg: AgentConfig
+    default_setups: List[SetupSpec]
+    default_product: str = "BTC-USD"
+    default_exchange: Optional[str] = None
+    feed_factory: Optional[Callable[[str, str, int], object]] = None  # (exchange, product, granularity)
+    _cache: Dict[str, DashboardData] = field(default_factory=dict)
+
+    def discover(self) -> List[str]:
+        found = []
+        candidates = [self.root] + sorted(p for p in self.root.glob("*") if p.is_dir()) + \
+            sorted(p for p in self.root.glob("*/*") if p.is_dir())
+        for d in candidates:
+            if (d / "journal").is_dir():
+                rel = d.relative_to(self.root).as_posix()
+                found.append("." if rel == "." else rel)
+        return found
+
+    def describe(self) -> List[dict]:
+        out = []
+        for rid in self.discover():
+            meta = _run_meta(self.root / rid) or {}
+            out.append({"id": rid, "product": meta.get("product"), "market": meta.get("market"),
+                        "granularity_s": meta.get("granularity_s"), "decider": meta.get("decider")})
+        return out
+
+    def get(self, run_id: Optional[str]) -> DashboardData:
+        runs = self.discover()
+        if not runs:
+            raise LookupError(f"no runs with a journal under {self.root}")
+        if run_id not in runs:  # also rejects any path that is not a discovered run
+            run_id = runs[0]
+        if run_id not in self._cache:
+            self._cache[run_id] = self._build(run_id)
+        return self._cache[run_id]
+
+    def _build(self, run_id: str) -> DashboardData:
+        run_dir = self.root / run_id
+        meta = _run_meta(run_dir)
+        if meta:
+            cfg = AgentConfig.from_dict(meta["config"])
+            setups = [SetupSpec(**x) for x in meta["setups"]]
+            product, exchange = meta["product"], meta.get("exchange")
+        else:
+            cfg, setups, product, exchange = self.default_cfg, self.default_setups, self.default_product, self.default_exchange
+            last = tail_jsonl(run_dir / "journal" / "steps.jsonl", 1)
+            if last:
+                product = last[0].get("symbol") or product
+                if last[0].get("granularity_s"):
+                    cfg = dataclasses.replace(cfg, granularity_s=int(last[0]["granularity_s"]))
+        ticker = None
+        if exchange and self.feed_factory is not None:
+            try:
+                ticker = Ticker(self.feed_factory(exchange, product, cfg.granularity_s))
+                ticker.start()
+            except Exception as e:  # e.g. missing Alpaca keys in this window: show it, keep going
+                ticker = Ticker(None, error=f"{type(e).__name__}: {e}"[:300])
+        return DashboardData(run_dir, cfg, setups, product, exchange.capitalize() if exchange else None, ticker,
+                             run_meta=meta)
+
+
+def make_handler(data, token: str):
+    """`data` is a RunCatalog, or a single DashboardData (one run)."""
     page = PAGE.read_text(encoding="utf-8").replace("__TOKEN__", token)
+
+    def pick(run_id):
+        return data.get(run_id) if isinstance(data, RunCatalog) else data
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep the console quiet
@@ -175,10 +262,14 @@ def make_handler(data: DashboardData, token: str):
             path, _, query = self.path.partition("?")
             if path == "/":
                 self._send(HTTPStatus.OK, page.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/api/runs":
+                runs = data.describe() if isinstance(data, RunCatalog) else [{"id": ".", "product": data.product}]
+                self._json(HTTPStatus.OK, {"runs": runs})
             elif path == "/api/state":
-                params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+                params = {k: unquote(v) for k, v in (p.split("=", 1) for p in query.split("&") if "=" in p)}
                 try:
-                    self._json(HTTPStatus.OK, data.state(params.get("v")))
+                    d = pick(params.get("run"))
+                    self._json(HTTPStatus.OK, {**d.state(params.get("v")), "run": params.get("run")})
                 except Exception as e:  # never take the page down; show the error in it
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(e).__name__}: {e}"})
             else:
@@ -191,23 +282,32 @@ def make_handler(data: DashboardData, token: str):
                 return self._json(HTTPStatus.FORBIDDEN, {"error": "bad token"})
             length = min(int(self.headers.get("Content-Length", "0") or 0), 1024)
             try:
-                action = json.loads(self.rfile.read(length) or b"{}").get("action")
+                body = json.loads(self.rfile.read(length) or b"{}")
             except json.JSONDecodeError:
-                action = None
+                body = {}
+            action = body.get("action")
             if action not in ("stop", "resume"):
                 return self._json(HTTPStatus.BAD_REQUEST, {"error": "action must be stop or resume"})
-            self._json(HTTPStatus.OK, {"kill_file": data.set_kill(action == "stop")})
+            try:
+                d = pick(body.get("run"))
+            except LookupError as e:
+                return self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
+            self._json(HTTPStatus.OK, {"kill_file": d.set_kill(action == "stop")})
 
     return Handler
 
 
-def serve(data: DashboardData, port: int = 8765, open_browser: bool = True) -> None:
+def serve(data, port: int = 8765, open_browser: bool = True) -> None:
     token = secrets.token_urlsafe(24)
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(data, token))
     url = f"http://127.0.0.1:{port}/"
-    print(f"Dashboard: {url}  (reading {data.journal_dir}; Ctrl+C to stop)")
-    if data.ticker is not None:
-        data.ticker.start()
+    if isinstance(data, RunCatalog):
+        runs = data.discover()
+        print(f"Dashboard: {url}  ({len(runs)} run(s) under {data.root}: {', '.join(runs) or 'none yet'}; Ctrl+C to stop)")
+    else:
+        print(f"Dashboard: {url}  (reading {data.journal_dir}; Ctrl+C to stop)")
+        if data.ticker is not None:
+            data.ticker.start()
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:

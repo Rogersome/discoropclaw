@@ -112,12 +112,14 @@ def evaluate_entry(
     gate: GateConfig,
     costs: CostConfig,
     calibrator: Calibrator = Calibrator(),
+    blocked_by: Optional[str] = None,
 ) -> GateResult:
-    """Decide whether to open a position for one setup. Every failed condition is listed."""
+    """Decide whether to open a position for one setup. Every failed condition is listed.
+    `blocked_by` is a reason from outside the model (market closed, event blackout...)."""
     probs = calibrator.direction_probs(decision.direction_probs)
     direction = decision.direction
     p = probs[direction.value]
-    reasons: List[str] = []
+    reasons: List[str] = [blocked_by] if blocked_by else []
 
     if decision.setup_quality < gate.min_setup_quality:
         reasons.append(f"setup_quality {decision.setup_quality} < {gate.min_setup_quality}")

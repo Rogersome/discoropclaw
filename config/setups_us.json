@@ -1,0 +1,43 @@
+{
+  "as_of": "2026-12-06",
+  "source": "research/2026-12-06-us-equities.md",
+  "note": "US stocks (Alpaca, regular session only). Horizons count 15-minute trading candles. Disabled entries are watch-only.",
+  "setups": [
+    {
+      "name": "qqq_ai_unwind_short",
+      "symbol": "QQQ",
+      "thesis": "AI-spending doubts are hitting the Nasdaq-100's biggest weights: on Dec 4 Nvidia fell 7.8% after saying it would miss a filing deadline, Oracle, AMD and Broadcom fell 8-9%, and reports said OpenAI is struggling to meet revenue targets. Short QQQ rallies that fail while the AI group stays weak.",
+      "allowed_directions": [
+        "short"
+      ],
+      "horizon_candles": 16,
+      "barrier_k": 1.0,
+      "invalidation": "Broadcom's results (Dec 9, after the close) reassure on AI demand and QQQ recovers its Dec 4 loss; Nvidia files its report; semiconductor shares lead a broad rebound.",
+      "enabled": true
+    },
+    {
+      "name": "spy_dip_long",
+      "symbol": "SPY",
+      "thesis": "The Dec 4 selloff was narrow (277 of 502 S&P 500 stocks rose), earnings have been beating estimates, and the VIX is back near 19-20 after spiking near 40 on Nov 20. Buy weakness in the broad index while the selling stays confined to AI names.",
+      "allowed_directions": [
+        "long"
+      ],
+      "horizon_candles": 26,
+      "barrier_k": 1.0,
+      "invalidation": "Selling broadens (most S&P 500 stocks falling alongside the AI names), SPY closes below its Nov 20 low, or the Fed signals more hikes on Dec 9 than the one already priced.",
+      "enabled": true
+    },
+    {
+      "name": "qqq_ai_rebound_long",
+      "symbol": "QQQ",
+      "thesis": "If Broadcom's Dec 9 results reassure on AI demand, the AI group could rebound sharply from oversold levels. Watch only until the results are out.",
+      "allowed_directions": [
+        "long"
+      ],
+      "horizon_candles": 26,
+      "barrier_k": 1.0,
+      "invalidation": "Broadcom guides AI revenue below expectations, or Nvidia's delayed filing reveals a material problem.",
+      "enabled": false
+    }
+  ]
+}

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 MAX_KELLY_MULTIPLIER = 0.25  # quarter Kelly: a hard ceiling, not a default
 
@@ -83,14 +83,48 @@ class DeciderConfig:
             raise ValueError(f"claude_effort must be low, medium, high, xhigh or max, got {self.claude_effort!r}")
 
 
+MARKETS = ("crypto", "us_equity")
+
+
+def parse_utc(s: str) -> int:
+    """ISO 8601 / RFC 3339 to unix seconds. Accepts 'Z' and up to nanosecond fractions."""
+    import datetime as dt
+    import re
+
+    s = s.strip().replace("Z", "+00:00")
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)  # Python may reject more than 6 fractional digits
+    t = dt.datetime.fromisoformat(s)
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=dt.timezone.utc)
+    return int(t.timestamp())
+
+
 @dataclass(frozen=True)
 class AgentConfig:
     granularity_s: int = 60
+    market: str = "crypto"  # "crypto" (24/7) or "us_equity" (regular session only)
+    entry_cutoff_minutes: int = 15  # us_equity: no new positions this close to the close
+    blackouts: List[dict] = field(default_factory=list)  # [{"start", "end", "label"}]: no new positions
     gate: GateConfig = field(default_factory=GateConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     costs: CostConfig = field(default_factory=CostConfig)
     escalation: EscalationConfig = field(default_factory=EscalationConfig)
     decider: DeciderConfig = field(default_factory=DeciderConfig)
+
+    def __post_init__(self) -> None:
+        if self.market not in MARKETS:
+            raise ValueError(f"market must be one of {MARKETS}, got {self.market!r}")
+        for b in self.blackouts:
+            if set(b) - {"start", "end", "label"} or not {"start", "end"} <= set(b):
+                raise ValueError(f"blackout needs start and end (and optional label): {b}")
+            if parse_utc(b["end"]) <= parse_utc(b["start"]):
+                raise ValueError(f"blackout ends before it starts: {b}")
+
+    def blackout_at(self, ts: int) -> Optional[str]:
+        for b in self.blackouts:
+            if parse_utc(b["start"]) <= ts < parse_utc(b["end"]):
+                return b.get("label") or "event blackout"
+        return None
 
     @classmethod
     def load(cls, path: str | Path | None) -> "AgentConfig":
