@@ -20,6 +20,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +62,12 @@ class HistoryProvider(Protocol):
 
 
 # ------------------------------------------------------------------ parsing (pure, tested with fixtures)
+# An exchange ticker: 1-5 capitals, optionally a share class (BRK.B). Alpaca's asset list also
+# carries CUSIP-like placeholders for rights, escrows and other corporate-action leftovers
+# ("003CVR016", "5326esc96"); its data API refuses a whole request that names one.
+PLAIN_TICKER = re.compile(r"^[A-Z]{1,5}(?:[./][A-Z]{1,2})?$")
+
+
 def parse_assets(payload: list) -> List[AssetInfo]:
     out = []
     for a in payload:
@@ -288,6 +295,34 @@ class AlpacaHistory:
             tmp.replace(path)
         return data
 
+    def _paged_symbols(self, url: str, params: dict, key: str):
+        """_paged for a request naming several symbols. If Alpaca refuses the request as bad (one
+        symbol it does not know can do that), split the symbols and ask again, skipping only the
+        symbols it refuses on their own."""
+        import requests
+
+        try:
+            return self._paged(url, params, key)
+        except requests.HTTPError as e:
+            if getattr(e.response, "status_code", None) != 400:
+                raise
+            syms = params["symbols"].split(",")
+            if len(syms) == 1:
+                note = f"Alpaca refused symbol {syms[0]}; skipped"
+                if note not in self.notes:
+                    self.notes.append(note)
+                return {}
+            half = len(syms) // 2
+            merged: dict = {}
+            for part in (syms[:half], syms[half:]):
+                got = self._paged_symbols(url, {**params, "symbols": ",".join(part)}, key)
+                for k, v in (got or {}).items():
+                    if isinstance(v, list):
+                        merged.setdefault(k, []).extend(v)
+                    else:
+                        merged[k] = v
+            return merged
+
     def _chunks(self, symbols: Sequence[str], n: Optional[int] = None):
         n = n or self.chunk
         s = sorted(set(symbols))
@@ -310,6 +345,13 @@ class AlpacaHistory:
                                 lambda st=status: self._get(f"{TRADING}/v2/assets",
                                                             {"status": st, "asset_class": "us_equity"}))
             out += parse_assets(rows)
+        odd = [a for a in out if not PLAIN_TICKER.match(a.symbol)]
+        if odd:
+            out = [a for a in out if PLAIN_TICKER.match(a.symbol)]
+            note = f"{len(odd)} Alpaca assets whose symbol is not a ticker (rights, escrows, CUSIP placeholders) skipped"
+            if note not in self.notes:
+                self.notes.append(note)
+                self.log("  " + note)
         from .symbol_directory import lookup
 
         directory = self.directory()
@@ -328,7 +370,8 @@ class AlpacaHistory:
         for i, chunk in enumerate(chunks):
             params = {"symbols": ",".join(chunk), "timeframe": "1Day", "start": start, "end": end_iso,
                       "adjustment": "raw", "feed": self.feed, "limit": 10000}
-            raw = self._cached("daily", params, lambda p=params: self._paged(f"{DATA}/v2/stocks/bars", p, "bars"),
+            raw = self._cached("daily", params,
+                               lambda p=params: self._paged_symbols(f"{DATA}/v2/stocks/bars", p, "bars"),
                                keep=self._final(end_ts))
             out.update(parse_daily(raw))
             if (i + 1) % 10 == 0:
@@ -348,7 +391,7 @@ class AlpacaHistory:
                       "end": iso(end), "adjustment": "raw", "feed": self.feed, "limit": 10000}
 
             def fetch(p=params):
-                bars = parse_intraday(self._paged(f"{DATA}/v2/stocks/bars", p, "bars"), self.bar_minutes)
+                bars = parse_intraday(self._paged_symbols(f"{DATA}/v2/stocks/bars", p, "bars"), self.bar_minutes)
                 return {s: [[c.ts_open, c.open, c.high, c.low, c.close, c.volume] for c in bs] for s, bs in bars.items()}
             raw = self._cached("intraday", params, fetch, keep=self._final(end))
             for sym in chunk:
@@ -371,7 +414,7 @@ class AlpacaHistory:
             params = {"symbols": ",".join(chunk), "start": iso(end - window_s), "end": iso(end),
                       "limit": 10000, "sort": "desc", "feed": self.feed}
             raw = self._cached("quotes_batch", params,
-                               lambda p=params: {"quotes": self._paged(f"{DATA}/v2/stocks/quotes", p, "quotes")},
+                               lambda p=params: {"quotes": self._paged_symbols(f"{DATA}/v2/stocks/quotes", p, "quotes")},
                                keep=self._final(ts))
             for sym in chunk:
                 out[sym] = parse_best_quote(raw, sym) if self.feed == "sip" else parse_latest_quote(raw, sym)

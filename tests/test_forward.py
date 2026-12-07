@@ -1,5 +1,6 @@
 """The scanner forward test with a fake Alpaca, a fake scanner and a simulated clock (no network)."""
 import csv
+from types import SimpleNamespace as NS
 import json
 import math
 
@@ -260,3 +261,30 @@ def test_alpaca_quotes_for_many_symbols_in_one_request(tmp_path, monkeypatch):
     assert len(batch) == 2 and batch[0]["symbols"] == "AAA,BBB,CCC" and batch[0]["sort"] == "desc"
     singles = [p for p in asked if p["symbols"] == "CCC"]
     assert len(singles) == 1
+
+
+def test_alpaca_skips_non_ticker_assets_and_isolates_refused_symbols(tmp_path, monkeypatch):
+    import requests
+
+    from tradeagent.universe import AlpacaHistory
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
+    h = AlpacaHistory(tmp_path, symbol_directory={}, log=lambda *_: None)
+    seen = []
+
+    def fake_get(url, params):
+        if url.endswith("/v2/assets"):
+            names = ("AAA", "BRK.B", "003CVR016", "5326esc96") if params["status"] == "inactive" else ("BBB",)
+            return [{"symbol": s, "name": s, "exchange": "NYSE", "status": params["status"], "tradable": True,
+                     "class": "us_equity"} for s in names]
+        syms = params["symbols"].split(",")
+        seen.append(syms)
+        if "ZZBAD" in syms:  # Alpaca refuses the whole request for one symbol it does not know
+            raise requests.HTTPError("400 Client Error", response=NS(status_code=400))
+        return {"bars": {s: [{"t": "2026-03-02T05:00:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}] for s in syms}}
+
+    h._get = fake_get
+    assert sorted(a.symbol for a in h.assets()) == ["AAA", "BBB", "BRK.B"]
+    out = h.daily_bars(["AAA", "BBB", "CCC", "ZZBAD"], "2026-03-01", "2026-03-03")
+    assert sorted(out) == ["AAA", "BBB", "CCC"] and any("ZZBAD" in n for n in h.notes)
