@@ -42,7 +42,14 @@ from .state_engine import BookSnapshot
 from .timing import Eta, Stopwatch, fmt_duration
 from .universe import HistoryProvider, Session, minutes_to_close
 
-ARMS = ("current", "scanner")
+ARMS = ("current", "scanner", "h2")
+ARM_TITLES = {"current": "Current (SPY + QQQ)", "scanner": "Scanner watchlist",
+              "h2": "H2: long, 09:25 list, before 12:00"}
+# H2 was fixed in docs/scanner_backtest_results.md before any test of it: the names on the 09:25
+# list with a long bias, long only, new entries before 12:00 New York; otherwise the same logic.
+H2_ENTRY_END = "12:00"
+VERDICT_T = 1.65  # one-sided, about 5%
+VERDICT_MIN_TRADES = 30
 
 
 @dataclass(frozen=True)
@@ -342,6 +349,7 @@ def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, temp
         "arms": {arm: {**arm_metrics(trades[arm], equity_by_day[arm], bs.cash, names_per_day[arm], bs.fee_bps),
                        "kill_switch_tripped": accounts[arm].risk.kill_latched} for arm in ARMS},
         "selection": _selection_summary(diagnostics),
+        "hypotheses": None,  # filled below
         "spread_at_entry_bps": {arm: _median([r["entry_spread_bps"] for r in trades[arm]]) for arm in ARMS},
         "data": {
             "assets_active": sum(a.status == "active" for a in assets),
@@ -357,6 +365,7 @@ def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, temp
             "source_notes": list(getattr(provider, "notes", [])),
         },
     }
+    report["hypotheses"] = hypotheses(report["arms"])
     return {"report": report, "trades": trades}
 
 
@@ -523,6 +532,8 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
     events = sorted([(t, 0, "scan", p) for t, p in scans] + [(t, 1, "trade", None) for t in trade_times])
     watch: Dict[str, str] = {}  # symbol -> bias, latest scan
     first_list: List[str] = []
+    h2_names: List[str] = []
+    h2_end = ny_ts(D, H2_ENTRY_END)
     for t, _, kind, phase in events:
         if kind == "scan":
             open_pos = sorted(s for s, a in agents["scanner"].items() if a.bracket is not None)
@@ -532,6 +543,7 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
                 dq.load(sorted(watch))  # their quotes are needed at the next trading step
             if phase == "premarket":
                 first_list = [w["symbol"] for w in res.watchlist if not w["kept_for_position"]]
+                h2_names = [w["symbol"] for w in res.watchlist if not w["kept_for_position"] and w["bias"] == "long"]
                 for w in res.watchlist:
                     diagnostics.append(_diag(D, "scanner", w["symbol"], dd, session, w["features"]))
             continue
@@ -564,6 +576,11 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
                 book, block = market("scanner", sym, None if sym in watch else "not on the watchlist")
                 _step(agents["scanner"], accounts["scanner"], sym, watch.get(sym, "none"), t, D, candle_hist, c15,
                       dd, acfg, templates, sess_info, block, book)
+            # H2: the 09:25 list's long names all day, long only, new entries before 12:00
+            for sym in sorted(set(h2_names) | {s for s, a in agents["h2"].items() if a.bracket is not None}):
+                book, block = market("h2", sym, None if t < h2_end else f"H2: no new entries from {H2_ENTRY_END}")
+                _step(agents["h2"], accounts["h2"], sym, "long" if sym in h2_names else "none", t, D, candle_hist,
+                      c15, dd, acfg, templates, sess_info, block, book)
             # current arm: the fixed tickers, direction from their own move today
             for sym in bs.baseline:
                 if sym not in dd:
@@ -578,6 +595,7 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
         if sym in dd:
             diagnostics.append(_diag(D, "current", sym, dd, session, {}))
     names_per_day["scanner"].append(len(first_list))
+    names_per_day["h2"].append(len(h2_names))
     names_per_day["current"].append(len([s for s in bs.baseline if s in dd]))
     for arm in ARMS:
         marks = {s: (dd[s].candles15[-1].close if s in dd and dd[s].candles15 else 0.0) for s in agents[arm]}
@@ -680,28 +698,81 @@ def _fmt(x, nd=2, suffix=""):
     return "n/a" if x is None else f"{x:,.{nd}f}{suffix}"
 
 
+def _row(label: str, arms: Sequence[str], r: dict, cell) -> str:
+    return f"| {label} | " + " | ".join(cell(r["arms"][k]) for k in arms) + " |"
+
+
+def hypotheses(arms: dict) -> dict:
+    """The verdicts fixed before the out-of-sample test (docs/scanner_backtest_results.md):
+    H1 scanner beats SPY + QQQ per trade; H2 the long / 09:25-list / before-noon variant makes money
+    per trade. Each holds only with t >= VERDICT_T (one-sided) and at least VERDICT_MIN_TRADES trades."""
+    def stat(m):
+        return (m.get("avg_net_per_trade_pct"), m.get("se_net_per_trade_pct"), m.get("trades", 0))
+
+    out = {}
+    (ms, ss, ns), (mc, sc, nc) = stat(arms["scanner"]), stat(arms["current"])
+    if None in (ms, ss, mc, sc) or not (ss or sc):
+        out["H1"] = {"verdict": "not enough trades", "trades": [ns, nc]}
+    else:
+        diff, se = ms - mc, (ss ** 2 + sc ** 2) ** 0.5
+        t = diff / se if se else 0.0
+        ok = t >= VERDICT_T and ns >= VERDICT_MIN_TRADES
+        out["H1"] = {"diff_pct": diff, "se_pct": se, "t": t, "trades": [ns, nc],
+                     "verdict": "holds" if ok else ("too few trades" if ns < VERDICT_MIN_TRADES else "not shown")}
+    if "h2" in arms:
+        mh, sh, nh = stat(arms["h2"])
+        if mh is None or not sh:
+            out["H2"] = {"verdict": "not enough trades", "trades": nh}
+        else:
+            t = mh / sh
+            ok = t >= VERDICT_T and nh >= VERDICT_MIN_TRADES
+            out["H2"] = {"mean_pct": mh, "se_pct": sh, "t": t, "trades": nh,
+                         "verdict": "holds" if ok else ("too few trades" if nh < VERDICT_MIN_TRADES else "not shown")}
+    return out
+
+
+def _hypotheses_lines(r: dict) -> List[str]:
+    h = r.get("hypotheses") or {}
+    if not h:
+        return []
+    lines = ["## Hypotheses fixed before testing (docs/scanner_backtest_results.md)", "",
+             f"A hypothesis holds only with t >= {VERDICT_T} (one-sided, about 5%) and at least "
+             f"{VERDICT_MIN_TRADES} trades. Only meaningful on sessions not used to form it "
+             "(anything after 2026-09-10 was used).", ""]
+    h1, h2 = h.get("H1"), h.get("H2")
+    if h1:
+        lines.append(f"- **H1**, scanner beats SPY + QQQ per trade: **{h1['verdict']}**"
+                     + (f" (difference {h1['diff_pct']:+.3f}% ± {h1['se_pct']:.3f}%, t {h1['t']:.2f}, "
+                        f"{h1['trades'][0]} vs {h1['trades'][1]} trades)" if "t" in h1 else ""))
+    if h2:
+        lines.append(f"- **H2**, long / 09:25 list / entries before 12:00 makes money per trade: **{h2['verdict']}**"
+                     + (f" ({h2['mean_pct']:+.3f}% ± {h2['se_pct']:.3f}%, t {h2['t']:.2f}, {h2['trades']} trades)"
+                        if "t" in h2 else ""))
+    return lines + [""]
+
+
 def report_markdown(r: dict) -> str:
-    a, b = r["arms"]["current"], r["arms"]["scanner"]
+    arms = [k for k in ARMS if k in r["arms"]]
     s = r["settings"]
     lines = [
         f"# Scanner backtest: {r['period'][0]} to {r['period'][1]} ({r['sessions']} sessions)", "",
-        "Same entry/exit logic in both arms: setup templates following the day's direction, the offline "
+        "Same entry/exit logic in every arm: setup templates following the day's direction, the offline "
         "heuristic decider, the gate, risk-capped sizing, stop/target/time exits, flat "
         f"{s['flatten_minutes_before_close']} min before the close. Costs: {s['fee_bps']} bps fee + "
         + (f"half the quoted spread + {s['slippage_pct']}% slippage per side." if s.get("spread_costs")
            else f"{s['slippage_pct']}% slippage per side (flat, no spread).")
         + (f" A new entry needs a quote from the last {s.get('quote_max_age_min', 30)} min with a spread under the "
            f"scanner's limit." if s.get("entry_spread_check") else ""), "",
-        "| | Current (SPY + QQQ) | Scanner watchlist |", "|---|---|---|",
-        f"| Trades | {a['trades']} | {b['trades']} |",
-        f"| Win rate (net) | {_fmt(a['win_rate'] and a['win_rate'] * 100, 1, '%')} | {_fmt(b['win_rate'] and b['win_rate'] * 100, 1, '%')} |",
-        f"| Avg net per trade (± se) | {_fmt(a['avg_net_per_trade_pct'], 3, '%')} (± {_fmt(a['se_net_per_trade_pct'], 3, '%')}) "
-        f"| {_fmt(b['avg_net_per_trade_pct'], 3, '%')} (± {_fmt(b['se_net_per_trade_pct'], 3, '%')}) |",
-        f"| Total P&L | ${_fmt(a['total_pnl'])} ({_fmt(a['total_return_pct'], 2, '%')}) | "
-        f"${_fmt(b['total_pnl'])} ({_fmt(b['total_return_pct'], 2, '%')}) |",
-        f"| Max drawdown | {_fmt(a['max_drawdown_pct'], 2, '%')} | {_fmt(b['max_drawdown_pct'], 2, '%')} |",
-        f"| Names on the list per day | {_fmt(a['avg_names_per_day'], 1)} | {_fmt(b['avg_names_per_day'], 1)} |",
-        f"| Exits | {a['exits']} | {b['exits']} |", "",
+        "| | " + " | ".join(ARM_TITLES[k] for k in arms) + " |", "|---" * (len(arms) + 1) + "|",
+        _row("Trades", arms, r, lambda m: str(m["trades"])),
+        _row("Win rate (net)", arms, r, lambda m: _fmt(m["win_rate"] and m["win_rate"] * 100, 1, "%")),
+        _row("Avg net per trade (± se)", arms, r, lambda m: f"{_fmt(m['avg_net_per_trade_pct'], 3, '%')} "
+                                                            f"(± {_fmt(m['se_net_per_trade_pct'], 3, '%')})"),
+        _row("Total P&L", arms, r, lambda m: f"${_fmt(m['total_pnl'])} ({_fmt(m['total_return_pct'], 2, '%')})"),
+        _row("Max drawdown", arms, r, lambda m: _fmt(m["max_drawdown_pct"], 2, "%")),
+        _row("Names on the list per day", arms, r, lambda m: _fmt(m["avg_names_per_day"], 1)),
+        _row("Exits", arms, r, lambda m: str(m["exits"])), "",
+        *_hypotheses_lines(r),
         "## Is the scanner finding names in play?", "",
         f"- Average regular-session range: current {_fmt(r['selection']['current']['avg_intraday_range_pct'], 2, '%')}, "
         f"scanner {_fmt(r['selection']['scanner']['avg_intraday_range_pct'], 2, '%')}.",

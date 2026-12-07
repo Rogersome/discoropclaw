@@ -1,10 +1,11 @@
+import datetime as dt
 import json
 
 import pytest
 
 from tradeagent.backtest import BacktestSettings, instantiate, load_templates, run_backtest
 from tradeagent.config import AgentConfig, ScannerConfig
-from tradeagent.scanner import ny_ts
+from tradeagent.scanner import ny_date, ny_minute, ny_ts
 
 from .synthetic_market import SyntheticHistory
 
@@ -29,7 +30,7 @@ def test_templates_follow_bias():
 def test_backtest_end_to_end(tmp_path):
     p = SyntheticHistory()
     r = _run(tmp_path, p)
-    assert set(r["arms"]) == {"current", "scanner"}
+    assert set(r["arms"]) == {"current", "scanner", "h2"}
     assert r["sessions"] == 4
     scans = [json.loads(line) for line in (tmp_path / "scans.jsonl").read_text().splitlines()]
     assert scans and all(s["cutoff"] == s["as_of"] - 15 * 60 for s in scans)
@@ -195,3 +196,33 @@ def test_skipping_refreshes_between_trading_steps_changes_no_trade(tmp_path):
     step, trades_step, n_step = run("step", False)
     assert trades_every == trades_step and every["arms"] == step["arms"]
     assert n_step < n_every / 2  # 5-minute refreshes, trades every 15 minutes
+
+
+def test_h2_arm_trades_only_long_names_from_the_0925_list_before_noon(tmp_path):
+    import csv
+
+    r = _run(tmp_path, SyntheticHistory())
+    scans = [json.loads(line) for line in (tmp_path / "scans.jsonl").read_text().splitlines()]
+    longs = {(s["scan_date"], w["symbol"]) for s in scans if s["phase"] == "premarket"
+             for w in s["watchlist"] if w["bias"] == "long" and not w["kept_for_position"]}
+    rows = [x for x in csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8")) if x["arm"] == "h2"]
+    assert rows, "the synthetic market should give H2 something to trade"
+    for x in rows:
+        ts = dt.datetime.strptime(x["entry_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc).timestamp()
+        assert x["direction"] == "long" and (ny_date(ts), x["symbol"]) in longs
+        assert ny_minute(ts) < 12 * 60
+    assert "## Hypotheses fixed before testing" in (tmp_path / "report.md").read_text()
+    assert set(r["hypotheses"]) == {"H1", "H2"}
+
+
+def test_hypothesis_verdicts():
+    from tradeagent.backtest import hypotheses
+
+    def arm(mean, se, n):
+        return {"avg_net_per_trade_pct": mean, "se_net_per_trade_pct": se, "trades": n}
+
+    h = hypotheses({"current": arm(0.05, 0.05, 40), "scanner": arm(0.40, 0.10, 120), "h2": arm(0.30, 0.10, 45)})
+    assert h["H1"]["verdict"] == "holds" and abs(h["H1"]["t"] - 0.35 / (0.0125 ** 0.5)) < 1e-9
+    assert h["H2"]["verdict"] == "holds"
+    h = hypotheses({"current": arm(0.05, 0.05, 40), "scanner": arm(0.10, 0.10, 120), "h2": arm(0.30, 0.10, 12)})
+    assert h["H1"]["verdict"] == "not shown" and h["H2"]["verdict"] == "too few trades"

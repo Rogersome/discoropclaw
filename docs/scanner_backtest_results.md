@@ -230,6 +230,16 @@ settings unchanged:
 - **H2:** a single variant chosen now from v1 and v2: long only, names from the 09:25 list only,
   entries before 12:00. Its average net per trade is above zero.
 
+Exact definitions and decision rule (written before the run; the backtest computes the verdicts
+and prints them in report.md):
+- **H2 arm:** its own $100k paper account. It trades the names on the 09:25 list whose bias is
+  long, for the whole day whatever later refreshes say, long setups only, with new entries only
+  while the 15-minute candle closes before 12:00 New York. Exits, sizing, costs, the gate and the
+  entry spread check are the same as the other arms.
+- **Verdict:** a hypothesis holds only if t ≥ 1.65 (one-sided, about 5%) on the average net
+  return per trade and the tested arm has at least 30 trades. For H1, t is the difference in means
+  over the combined standard error. Otherwise it is "not shown" (or "too few trades").
+
 Nothing else is evaluated, so the result cannot be another pick among many slices. If H2 holds
 on fresh data, it would be worth paper trading. If it fails, the scanner's value lies in finding
 movers, not in this entry/exit logic.
