@@ -615,4 +615,12 @@ def main(argv=None) -> int:
     rk.set_defaults(fn=cmd_reset_kill)
 
     args = p.parse_args(argv)
-    return args.fn(args)
+    if args.fn in (cmd_paper, cmd_ui, cmd_backtest):  # runs until stopped, or times itself
+        return args.fn(args)
+    from .timing import fmt_duration
+
+    t0 = time.monotonic()
+    try:
+        return args.fn(args)
+    finally:
+        print(f"Finished in {fmt_duration(time.monotonic() - t0)}", file=sys.stderr)

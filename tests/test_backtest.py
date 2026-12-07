@@ -167,3 +167,16 @@ def test_entries_need_a_tight_recent_quote_and_fills_pay_the_spread(tmp_path):
     assert flat["settings"]["slippage_pct"] == 0.05
     rows = list(csv.DictReader(open(tmp_path / "flat" / "trades.csv", encoding="utf-8")))
     assert rows and all(x["entry_spread_bps"] == "" for x in rows)
+
+
+def test_run_time_is_logged_and_saved_outside_the_report(tmp_path):
+    lines = []
+    p = SyntheticHistory()
+    run_backtest(p, SCFG, ACFG, TEMPLATES, BacktestSettings(days=2, end=p.dates[-1], refresh_min=30), tmp_path,
+                 log=lines.append)
+    day_lines = [x for x in lines if x.startswith("  20") and " candidates" in x]
+    assert "day 1/2" in day_lines[0] and "elapsed" in day_lines[0] and "left" in day_lines[1]
+    assert lines[-1].startswith("Finished in ")
+    tm = json.loads((tmp_path / "timing.json").read_text())
+    assert tm["sessions"] == 2 and {"scans", "trading", "waiting for bar data"} <= set(tm["parts_s"])
+    assert "timing" not in (tmp_path / "report.json").read_text()

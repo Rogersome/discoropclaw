@@ -140,6 +140,14 @@ def inspect(run: Path) -> str:
     slip_used = float(st.get("slippage_pct", 0.05))
     cost_rt = 2 * (slip_used + float(st.get("fee_bps", 0.5)) / 100)  # plus each trade's spread, if recorded
     out: List[str] = [f"# Backtest breakdown: {run}", ""]
+    timing_path = run / "timing.json"
+    if timing_path.exists():
+        from .timing import fmt_duration
+
+        tm = json.loads(timing_path.read_text(encoding="utf-8"))
+        parts = ", ".join(f"{k} {fmt_duration(v)}" for k, v in tm.get("parts_s", {}).items() if v >= 0.05)
+        out += [f"Run time: {fmt_duration(tm.get('total_s'))} ({fmt_duration(tm.get('per_session_s'))} per session"
+                + (f"; {parts}" if parts else "") + ")", ""]
 
     s = scans_summary(run / "scans.jsonl")
     out += ["## Watchlists", ""]

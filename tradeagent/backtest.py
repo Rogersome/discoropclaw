@@ -39,6 +39,7 @@ from .scanner import (AssetInfo, DailyBar, Quote, TickerData, atr_pct, avg_dolla
                       ny_ts, run_scan, scan_record, scan_schedule, spread_pct, truncate)
 from .schema import Direction, SetupSpec
 from .state_engine import BookSnapshot
+from .timing import Eta, Stopwatch, fmt_duration
 from .universe import HistoryProvider, Session, minutes_to_close
 
 ARMS = ("current", "scanner")
@@ -196,6 +197,23 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
                  bs: BacktestSettings, out_dir: str | Path, log: Callable[[str], None] = print) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    sw = Stopwatch()
+    result = _run(provider, scfg, acfg, templates, bs, out, log, sw)
+    if result.get("estimate_only"):
+        log(f"Finished in {sw.describe()}")
+        return result
+    report, trades = result["report"], result["trades"]
+    with sw.part("writing the report"):
+        _write_outputs(out, report, trades)
+    timing = {**sw.summary(), "sessions": report["sessions"],
+              "per_session_s": round(sw.elapsed() / max(1, report["sessions"]), 3)}
+    (out / "timing.json").write_text(json.dumps(timing, indent=2), encoding="utf-8")  # kept out of report.json:
+    log(f"Finished in {sw.describe()}")  # the report stays identical from run to run
+    return report
+
+
+def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, templates: Sequence[dict],
+         bs: BacktestSettings, out: Path, log: Callable[[str], None], sw: Stopwatch) -> dict:
     version = _git_version()
     if bs.refresh_min:
         scfg = dataclasses.replace(scfg, refresh_min=bs.refresh_min)
@@ -286,24 +304,31 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
 
     prefetch = bs.prefetch if bs.prefetch is not None else bool(getattr(provider, "thread_safe", False))
     day_list = sorted(need)
+    sw.parts["setup (calendar, universe, daily bars)"] += sw.elapsed()  # no part is running yet
     load = (lambda d: _Background(provider.day_data, sorted(need[d]), d)) if prefetch else None
     pending = load(day_list[0]) if prefetch and day_list else None
+    eta: Optional[Eta] = None  # paced on test days only: history days just load data
     for k, d in enumerate(day_list):
-        if prefetch:
-            dd = pending.result()
-            pending = load(day_list[k + 1]) if k + 1 < len(day_list) else None
-        else:
-            dd = provider.day_data(sorted(need[d]), d)
+        with sw.part("waiting for bar data"):
+            if prefetch:
+                dd = pending.result()
+                pending = load(day_list[k + 1]) if k + 1 < len(day_list) else None
+            else:
+                dd = provider.day_data(sorted(need[d]), d)
         for sym, x in dd.items():
             profiles[sym][d] = x.profile
             c15[sym][d] = x.candles15
-        if d not in test_dates:
-            continue
-        spent = getattr(provider, "estimated_cost", None)
-        log(f"  {d}: {len(cand[d])} candidates" + (f" (${spent:.2f} spent so far)" if spent is not None else ""))
-        _simulate_day(d, sess[d], dates, dd, cand[d], amap, index, splits, profiles, c15, news_all, provider,
-                      cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
-                      diagnostics, stats, scans_path, version, spread_log)
+        if d in test_dates:
+            eta = eta or Eta(len(test_dates))
+            spent = getattr(provider, "estimated_cost", None)
+            left = eta.left()
+            log(f"  {d}: {len(cand[d])} candidates" + (f" (${spent:.2f} spent so far)" if spent is not None else "")
+                + f" | day {test_dates.index(d) + 1}/{len(test_dates)}, {fmt_duration(sw.elapsed())} elapsed"
+                + (f", about {fmt_duration(left)} left" if left else ""))
+            _simulate_day(d, sess[d], dates, dd, cand[d], amap, index, splits, profiles, c15, news_all, provider,
+                          cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
+                          diagnostics, stats, scans_path, version, spread_log, sw)
+            eta.step()
 
     # 5. report
     trades = {arm: _collect_trades(agents[arm], bs.fee_bps, spread_log[arm]) for arm in ARMS}
@@ -329,8 +354,7 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
             "source_notes": list(getattr(provider, "notes", [])),
         },
     }
-    _write_outputs(out, report, trades)
-    return report
+    return {"report": report, "trades": trades}
 
 
 class _DayQuotes:
@@ -339,8 +363,9 @@ class _DayQuotes:
     latest quote before that time. Lookups only ever use quotes stamped strictly before the time
     asked, and skip records without a valid bid and ask."""
 
-    def __init__(self, provider, date: str, stats: dict):
+    def __init__(self, provider, date: str, stats: dict, sw: Optional[Stopwatch] = None):
         self.provider, self.date, self.stats = provider, date, stats
+        self.sw = sw or Stopwatch()
         self.series: Dict[str, Tuple[List[int], List[Quote]]] = {}
         self.asked: Dict[Tuple[str, int], Optional[Quote]] = {}
 
@@ -354,7 +379,8 @@ class _DayQuotes:
         missing = sorted({s for s in symbols if s not in self.series})
         if not missing:
             return
-        got = self.provider.session_quotes(missing, self.date)
+        with self.sw.part("quote downloads"):
+            got = self.provider.session_quotes(missing, self.date)
         for s in missing:
             qs = sorted((q for q in got.get(s, ()) if self._valid(q)), key=lambda q: q.ts)
             self.series[s] = ([q.ts for q in qs], qs)
@@ -376,8 +402,9 @@ class _DayQuotes:
         else:
             ask = [s for s in symbols if (s, ts) not in self.asked]
             if ask:
-                got = (self.provider.quotes_before(ask, ts) if hasattr(self.provider, "quotes_before")
-                       else {s: self.provider.quote_before(s, ts) for s in ask})
+                with self.sw.part("quote downloads"):
+                    got = (self.provider.quotes_before(ask, ts) if hasattr(self.provider, "quotes_before")
+                           else {s: self.provider.quote_before(s, ts) for s in ask})
                 for s in ask:
                     q = got.get(s)
                     self.asked[(s, ts)] = q if self._valid(q) and q.ts < ts else None
@@ -412,12 +439,13 @@ class _Background:
 
 def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, profiles, c15, news_all, provider,
                   cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
-                  diagnostics, stats, scans_path, version, spread_log=None):
+                  diagnostics, stats, scans_path, version, spread_log=None, sw: Optional[Stopwatch] = None):
     spread_log = spread_log if spread_log is not None else {arm: {} for arm in ARMS}
+    sw = sw or Stopwatch()
     i = dates.index(D)
     hist_dates = dates[max(0, i - max(cfg_pass.rvol_days, bs.history_sessions)):i]
     candle_hist = dates[max(0, i - bs.history_sessions):i]
-    dq = _DayQuotes(provider, D, stats)
+    dq = _DayQuotes(provider, D, stats, sw)
     max_age = bs.quote_max_age_min * 60
     pre_slots = (9 * 60 + 30 - 4 * 60) // cfg_pass.bar_minutes  # 04:00-09:30 in the volume profile
     for s in syms:
@@ -478,9 +506,10 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
     for t, _, kind, phase in events:
         if kind == "scan":
             open_pos = sorted(s for s, a in agents["scanner"].items() if a.bracket is not None)
-            res = scan(t, phase, open_pos)
-            watch = {w["symbol"]: w["bias"] for w in res.watchlist}
-            dq.load(sorted(watch))  # their quotes are needed at the next trading step
+            with sw.part("scans"):
+                res = scan(t, phase, open_pos)
+                watch = {w["symbol"]: w["bias"] for w in res.watchlist}
+                dq.load(sorted(watch))  # their quotes are needed at the next trading step
             if phase == "premarket":
                 first_list = [w["symbol"] for w in res.watchlist if not w["kept_for_position"]]
                 for w in res.watchlist:
@@ -509,21 +538,22 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
                         block = f"spread {sp:.3f}% > {cfg_pass.max_spread_pct}%" if sp is not None else "no valid quote"
             return book, block
 
-        # scanner arm: names on the latest watchlist, plus any open position
-        for sym in sorted(set(watch) | {s for s, a in agents["scanner"].items() if a.bracket is not None}):
-            book, block = market("scanner", sym, None if sym in watch else "not on the watchlist")
-            _step(agents["scanner"], accounts["scanner"], sym, watch.get(sym, "none"), t, D, candle_hist, c15, dd,
-                  acfg, templates, sess_info, block, book)
-        # current arm: the fixed tickers, direction from their own move today
-        for sym in bs.baseline:
-            if sym not in dd:
-                continue
-            td = truncate(td_for(sym), t - cfg_pass.data_lag_min * 60, D)
-            f, _ = features(td, D, t - cfg_pass.data_lag_min * 60, "intraday", cfg_pass)
-            b = "none" if f.get("change") in (None, 0) else ("long" if f["change"] > 0 else "short")
-            book, block = market("current", sym, None)
-            _step(agents["current"], accounts["current"], sym, b, t, D, candle_hist, c15, dd, acfg, templates,
-                  sess_info, block, book)
+        with sw.part("trading"):
+            # scanner arm: names on the latest watchlist, plus any open position
+            for sym in sorted(set(watch) | {s for s, a in agents["scanner"].items() if a.bracket is not None}):
+                book, block = market("scanner", sym, None if sym in watch else "not on the watchlist")
+                _step(agents["scanner"], accounts["scanner"], sym, watch.get(sym, "none"), t, D, candle_hist, c15,
+                      dd, acfg, templates, sess_info, block, book)
+            # current arm: the fixed tickers, direction from their own move today
+            for sym in bs.baseline:
+                if sym not in dd:
+                    continue
+                td = truncate(td_for(sym), t - cfg_pass.data_lag_min * 60, D)
+                f, _ = features(td, D, t - cfg_pass.data_lag_min * 60, "intraday", cfg_pass)
+                b = "none" if f.get("change") in (None, 0) else ("long" if f["change"] > 0 else "short")
+                book, block = market("current", sym, None)
+                _step(agents["current"], accounts["current"], sym, b, t, D, candle_hist, c15, dd, acfg, templates,
+                      sess_info, block, book)
     for sym in bs.baseline:
         if sym in dd:
             diagnostics.append(_diag(D, "current", sym, dd, session, {}))
