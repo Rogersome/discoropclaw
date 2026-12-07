@@ -836,7 +836,9 @@ def scan_at(provider: HistoryProvider, scfg: ScannerConfig, as_of: int, spread_c
         amap = {a.symbol: a for a in assets if a.status == "active"}  # live: today's tradable names
     stage0 = [s for s, a in amap.items() if filter_symbol_lists(a, scfg).passed and filter_asset_type(a, scfg).passed]
     log(f"{len(amap)} active assets, {len(stage0)} after asset-type filters; loading daily bars...")
-    daily = provider.daily_bars(stage0, start, D)
+    # the scan reads only finished days: through the previous session, which can be cached
+    prev = max((d for d in dates if d < D), default=D)
+    daily = provider.daily_bars(stage0, start, prev)
     index = {s: DailyIndex(b, [x.date for x in b]) for s, b in daily.items() if b}
     splits = provider.splits(sorted(index), start, D)
     cand = [s for s in stage0 if s in index and prefilter(s, amap[s], index[s], D, splits.get(s, ()), scfg) is None]

@@ -183,6 +183,12 @@ def test_alpaca_history_respects_the_free_plans_delay_and_types_etfs(tmp_path, m
     end = asked[-1]["end"]
     assert calendar.timegm(time.strptime(end, "%Y-%m-%dT%H:%M:%SZ")) <= now - 15 * 60
     today = time.strftime("%Y-%m-%d", time.gmtime(now - 5 * 3600))
+    h.daily_bars(["AAA"], "2026-01-05", today)  # through today: must still stop before the plan's window
+    p = [p for p in asked if p.get("timeframe") == "1Day"][-1]
+    assert calendar.timegm(time.strptime(p["end"], "%Y-%m-%dT%H:%M:%SZ")) <= now - 15 * 60
+    h.daily_bars(["AAA"], "2026-01-05", "2026-02-06")  # a past day: through its end, New York time
+    p = [p for p in asked if p.get("timeframe") == "1Day"][-1]
+    assert p["end"] == "2026-02-07T04:59:59Z"
     h.day_data(["AAA"], today)
     if any("timeframe" in p for p in asked):
         p = [p for p in asked if "timeframe" in p][-1]

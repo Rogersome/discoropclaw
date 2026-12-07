@@ -285,11 +285,14 @@ class AlpacaHistory:
     def daily_bars(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[DailyBar]]:
         out: Dict[str, List[DailyBar]] = {}
         chunks = list(self._chunks(symbols, 200))
+        # through the end of `end` (New York), but never into the window the plan may not read
+        end_ts = int(min(ny_ts(end, "23:59") + 59 if len(end) == 10 else parse_utc(end), self._latest_allowed()))
+        end_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end_ts))
         for i, chunk in enumerate(chunks):
-            params = {"symbols": ",".join(chunk), "timeframe": "1Day", "start": start, "end": end,
+            params = {"symbols": ",".join(chunk), "timeframe": "1Day", "start": start, "end": end_iso,
                       "adjustment": "raw", "feed": self.feed, "limit": 10000}
             raw = self._cached("daily", params, lambda p=params: self._paged(f"{DATA}/v2/stocks/bars", p, "bars"),
-                               keep=self._final(end))
+                               keep=self._final(end_ts))
             out.update(parse_daily(raw))
             if (i + 1) % 10 == 0:
                 self.log(f"  daily bars: {i + 1}/{len(chunks)} symbol groups")
