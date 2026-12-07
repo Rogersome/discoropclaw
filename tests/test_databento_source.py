@@ -349,3 +349,50 @@ def test_keep_alive_reuses_one_connection():
     finally:
         bento_http.requests = original
         srv.shutdown()
+
+
+def test_keep_alive_resends_after_a_dropped_connection():
+    """The server closes a connection without answering (as after an idle spell): the request is
+    sent again on a new connection; a connection idle too long is replaced before use."""
+    import http.server
+    import threading
+
+    from tradeagent.databento_source import _KeepAlive
+
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.client_address[1])
+            if len(seen) == 1:
+                self.close_connection = True  # hang up without a response
+                return
+            body = b"0.25"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    import requests
+
+    waits = []
+    ka = _KeepAlive(requests, sleep=waits.append)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/cost"
+    try:
+        with ka.post(url, data={"a": 1}, timeout=5) as r:
+            assert r.text == "0.25"
+        assert len(seen) == 2 and seen[0] != seen[1] and waits == [1.0]  # resent on a new connection
+        ka.IDLE_S = 0.0
+        with ka.post(url, data={"a": 1}, timeout=5) as r:
+            assert r.text == "0.25"
+        assert seen[2] != seen[1]  # idle connection replaced before use
+    finally:
+        srv.shutdown()

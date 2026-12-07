@@ -412,6 +412,11 @@ def cmd_backtest(args) -> int:
         if type(e).__name__ == "BudgetExceeded":
             print(f"\nStopped before spending more: {e}", file=sys.stderr)
             return 3
+        if any(c.__module__.split(".")[0] in ("requests", "urllib3", "databento") for c in type(e).__mro__):
+            print(f"\nThe connection to the data source failed ({type(e).__name__}: {e}).\nEverything "
+                  f"downloaded so far is cached: run the same command again to continue (nothing is paid twice).",
+                  file=sys.stderr)
+            return 4
         raise
     if report.get("estimate_only"):
         print(json.dumps(report, indent=2))

@@ -48,23 +48,50 @@ class _KeepAlive:
     """Stands in for the `requests` module inside the Databento SDK, which opens a new HTTPS
     connection for every call. Reusing one connection per thread saves the TLS handshake on each
     request: a few hundred milliseconds per call far from Databento's US servers, and a backtest
-    makes thousands of small calls. Anything other than get/post goes to `requests` itself."""
+    makes thousands of small calls. Anything other than get/post goes to `requests` itself.
 
-    def __init__(self, requests_module):
+    A reused connection can be closed by the server while idle (the backtest is busy simulating),
+    so a connection idle for more than IDLE_S is replaced, and a request that fails before any
+    response arrives (requests' ConnectionError: dropped connection, network blip) is sent again
+    on a fresh one. Nothing was served for such a request, so nothing is billed twice."""
+
+    IDLE_S = 15.0
+    RETRIES = 3
+
+    def __init__(self, requests_module, sleep: Callable[[float], None] = time.sleep):
         self._requests = requests_module
         self._local = threading.local()
+        self._sleep = sleep
 
     def _session(self):
         s = getattr(self._local, "session", None)
+        if s is not None and time.monotonic() - getattr(self._local, "last", 0.0) > self.IDLE_S:
+            s.close()
+            s = None
         if s is None:
             s = self._local.session = self._requests.Session()
         return s
 
+    def _call(self, method: str, *args, **kwargs):
+        for attempt in range(self.RETRIES + 1):
+            s = self._session()
+            try:
+                response = getattr(s, method)(*args, **kwargs)
+            except self._requests.exceptions.ConnectionError:
+                s.close()
+                self._local.session = None
+                if attempt == self.RETRIES:
+                    raise
+                self._sleep(min(2.0 ** attempt, 8.0))
+                continue
+            self._local.last = time.monotonic()
+            return response
+
     def get(self, *args, **kwargs):
-        return self._session().get(*args, **kwargs)
+        return self._call("get", *args, **kwargs)
 
     def post(self, *args, **kwargs):
-        return self._session().post(*args, **kwargs)
+        return self._call("post", *args, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self._requests, name)
