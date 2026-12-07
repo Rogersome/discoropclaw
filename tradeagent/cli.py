@@ -417,7 +417,7 @@ def cmd_backtest(args) -> int:
     bs = BacktestSettings(days=args.days, end=args.end, slippage_pct=args.slippage_pct, fee_bps=args.fee_bps,
                           refresh_min=args.refresh_min, news=args.news, spread_check_top=args.spread_check_top,
                           estimate_only=args.estimate_only, spread_costs=not args.flat_slippage,
-                          entry_spread_check=not args.no_entry_spread_check)
+                          entry_spread_check=not args.no_entry_spread_check, all_refreshes=args.all_refreshes)
     try:
         report = run_backtest(provider, scfg, acfg, load_templates(args.setups), bs, args.out)
     except Exception as e:
@@ -575,6 +575,8 @@ def main(argv=None) -> int:
                     help="per side, percent, on top of half the quoted spread (default 0.01; 0.05 with --flat-slippage)")
     bt.add_argument("--flat-slippage", action="store_true",
                     help="the first version's cost model: a flat slippage per side, no spread")
+    bt.add_argument("--all-refreshes", action="store_true",
+                    help="also run and log the 5-minute refreshes between trading steps (they cannot change a trade)")
     bt.add_argument("--no-entry-spread-check", action="store_true",
                     help="enter without checking the latest quote's spread (pre-market lists are still not filtered)")
     bt.add_argument("--fee-bps", type=float, default=0.5)

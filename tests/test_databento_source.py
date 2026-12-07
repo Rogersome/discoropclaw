@@ -396,3 +396,17 @@ def test_keep_alive_resends_after_a_dropped_connection():
         assert seen[2] != seen[1]  # idle connection replaced before use
     finally:
         srv.shutdown()
+
+
+def test_built_day_data_is_cached_and_identical(tmp_path):
+    p = provider(tmp_path)
+    p.sessions("2026-11-30", "2026-12-04")
+    first = p.day_data(["AAA"], "2026-12-04")
+    assert list((tmp_path / "cache" / "day_built").glob("*.json.gz"))
+    for f in (tmp_path / "cache" / "minute").glob("*.json.gz"):
+        f.unlink()  # the second load must not need the minute rows
+    c = FakeClient()
+    p2 = provider(tmp_path, client=c)
+    p2.sessions("2026-11-30", "2026-12-04")
+    assert p2.day_data(["AAA"], "2026-12-04") == first
+    assert not any(x["schema"] == "ohlcv-1m" for x in c.calls)

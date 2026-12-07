@@ -56,6 +56,9 @@ class BacktestSettings:
     # scanner's max_spread_pct (both arms). Pre-market lists no longer filter on spread.
     entry_spread_check: bool = True
     quote_max_age_min: int = 30
+    # Trades are decided every 15 minutes; only the refresh that leaves the list at a trading step
+    # can change a trade, so the ones in between are skipped. True: run and log every refresh.
+    all_refreshes: bool = False
     slippage_pct: Optional[float] = None  # per side, percent; default 0.01 with spread_costs, else 0.05
     fee_bps: float = 0.5
     cash: float = 100_000.0
@@ -469,16 +472,24 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
                 profiles=tuple((d, profiles[sym][d]) for d in hist_dates if d in profiles.get(sym, {})))
         return td
 
-    def scan(as_of: int, phase: str, open_pos):
-        """Rank with spreads unknown, take the latest quote before the cutoff for the top names, then
-        rank again with the spread filter enforced (names not checked fail it as 'spread unknown').
-        Before the open the spread is not filtered by default: it is checked at entry."""
+    def first_pass(as_of: int, phase: str):
+        """Rank with spreads unknown. Needs neither quotes nor the open positions (which only add
+        'kept' entries to the list), so every scan of the day can be ranked before trading starts
+        and all the quotes they will check fetched in one request."""
         memo: dict = {}  # the second pass reuses the work for every symbol that got no quote
         uni = {s: td_for(s) for s in syms}
-        first = run_scan(as_of, uni, cfg_pass, open_pos, phase, memo=memo)
+        first = run_scan(as_of, uni, cfg_pass, (), phase, memo=memo)
         checks = phase != "premarket" or cfg_pass.premarket_max_spread_pct is not None
         top = [c["symbol"] for c in (first.candidates[:bs.spread_check_top] if phase == "premarket"
                                      else first.candidates[:cfg_pass.top_n])] if checks else []
+        listed = [c["symbol"] for c in first.candidates[:cfg_pass.top_n]]  # the list if no spread check
+        return uni, first, memo, top, listed
+
+    def scan(as_of: int, phase: str, open_pos):
+        """Take the latest quote before the cutoff for the top names of the first pass, then rank
+        again with the spread filter enforced (names not checked fail it as 'spread unknown').
+        Before the open the spread is not filtered by default: it is checked at entry."""
+        uni, first, memo, top, _ = planned.pop(as_of)
         got = dq.latest_many(top, first.cutoff, max_age)
         stats["spread_checked"] += len(top)
         quoted = {s: dataclasses.replace(uni[s], quotes=(got[s],)) for s in top if got.get(s) is not None}
@@ -492,13 +503,22 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             f.write(json.dumps(rec, sort_keys=True) + "\n")
         return res
 
-    dq.load([s for s in bs.baseline if s in dd])
     # scans: the last pre-market scan sets the opening list; intraday refreshes after that
     schedule = scan_schedule(D, cfg_pass, close_hhmm=session.close)
     pre = [x for x in schedule if x[1] == "premarket"][-1:]
-    scans = pre + [x for x in schedule if x[1] == "intraday"]
+    intra = [x for x in schedule if x[1] == "intraday"]
     o_min, c_min = (int(t.split(":")[0]) * 60 + int(t.split(":")[1]) for t in (session.open, session.close))
     trade_times = [ny_ts(D, session.open) + k * 900 for k in range(1, (c_min - o_min) // 15 + 1)]
+    if not bs.all_refreshes:  # a refresh matters only through the list it leaves at a trading step
+        feeding = {max((x for x in intra if x[0] <= t), default=None) for t in trade_times} - {None}
+        intra = [x for x in intra if x in feeding]
+    scans = pre + intra
+    with sw.part("scans"):
+        planned = {t: first_pass(t, p) for t, p in scans}
+    # every quote the day's scans and trades can need, in one request per day (lookups by time
+    # are unaffected by which request brought a quote)
+    dq.load(sorted({s for _, _, _, top, listed in planned.values() for s in (*top, *listed)}
+                   | {s for s in bs.baseline if s in dd}))
 
     events = sorted([(t, 0, "scan", p) for t, p in scans] + [(t, 1, "trade", None) for t in trade_times])
     watch: Dict[str, str] = {}  # symbol -> bias, latest scan
@@ -703,6 +723,9 @@ def report_markdown(r: dict) -> str:
         (f"- Estimated data cost of this run: ${r['data']['estimated_cost_usd']:.2f}."
          if r["data"].get("estimated_cost_usd") is not None else ""),
         f"- Feed: {r['data']['feed']}, with a {r['data']['data_lag_min']}-minute data lag in every scan.",
+        ("- Intraday refreshes: every one was simulated and logged." if r["settings"].get("all_refreshes") else
+         "- Intraday refreshes: simulated at each trading step (every 15 minutes); the refreshes in between "
+         "cannot change a trade, so they were skipped (--all-refreshes runs and logs them)."),
         f"- Spreads: checked at each scan for the top-ranked names ({r['data'].get('spread_checked', 0)} checks)"
         + (f"; at entry, {r['data'].get('entry_checks', 0)} checks of flat names blocked "
            f"{r['data'].get('entry_blocked_no_quote', 0)} for no recent quote and "

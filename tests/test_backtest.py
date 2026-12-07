@@ -180,3 +180,18 @@ def test_run_time_is_logged_and_saved_outside_the_report(tmp_path):
     tm = json.loads((tmp_path / "timing.json").read_text())
     assert tm["sessions"] == 2 and {"scans", "trading", "waiting for bar data"} <= set(tm["parts_s"])
     assert "timing" not in (tmp_path / "report.json").read_text()
+
+
+def test_skipping_refreshes_between_trading_steps_changes_no_trade(tmp_path):
+    """Only the refresh that leaves the list at a trading step can change a trade: with or without
+    the refreshes in between, trades and P&L are identical; only the scan log is shorter."""
+    def run(name, every):
+        p = SyntheticHistory(n_sessions=26, n_stocks=30)
+        r = run_backtest(p, SCFG, ACFG, TEMPLATES, BacktestSettings(days=3, end=p.dates[-1], all_refreshes=every),
+                         tmp_path / name, log=lambda *_: None)
+        return r, (tmp_path / name / "trades.csv").read_text(), len((tmp_path / name / "scans.jsonl").read_text().splitlines())
+
+    every, trades_every, n_every = run("every", True)
+    step, trades_step, n_step = run("step", False)
+    assert trades_every == trades_step and every["arms"] == step["arms"]
+    assert n_step < n_every / 2  # 5-minute refreshes, trades every 15 minutes

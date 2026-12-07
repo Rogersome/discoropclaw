@@ -173,6 +173,19 @@ def aggregate_minutes(rows: Iterable[list], minutes: int) -> Dict[str, List[Cand
     return {s: [Candle(k, k + step, *map(float, m[k])) for k in sorted(m)] for s, m in buckets.items()}
 
 
+def _candles_to_json(cs) -> list:
+    return [[c.ts_open, c.ts_close, c.open, c.high, c.low, c.close, c.volume] for c in cs]
+
+
+def _day_to_json(d: DayData) -> dict:
+    return {"bars": _candles_to_json(d.bars), "profile": list(d.profile), "c15": _candles_to_json(d.candles15)}
+
+
+def _day_from_json(x: dict) -> DayData:
+    """Exact inverse of _day_to_json: JSON keeps ints as ints and floats to the last bit."""
+    return DayData(tuple(Candle(*c) for c in x["bars"]), tuple(x["profile"]), tuple(Candle(*c) for c in x["c15"]))
+
+
 def detect_splits(daily: Sequence[DailyBar]) -> List[str]:
     """Fallback when corporate-action data is unavailable: dates where the open is a whole split
     ratio away from the previous close (within 3%). Can mistake a real 50% move for a split."""
@@ -495,10 +508,22 @@ class DatabentoHistory:
         for chunk in self._chunks(symbols):
             params = dict(dataset=self.intraday_dataset, schema="ohlcv-1m", symbols=chunk, stype_in="raw_symbol",
                           start=self._iso(t0), end=self._iso(t1))
+            # the 5-minute bars, profile and 15-minute candles built from the minute data are cached
+            # too: loading them is several times faster than rebuilding them from minute rows
+            built = self._key("day_built", {**params, "bar_minutes": self.bar_minutes, "close": session.close,
+                                            "format": 1})
+            if built.exists():
+                saved = self._load(built)
+                for sym in chunk:
+                    out[sym] = _day_from_json(saved[sym]) if sym in saved else \
+                        to_day_data([], date, self.bar_minutes, session)
+                continue
             rows = self._fetch("minute", params, ohlcv_rows, keep=self._final(t1))
             bars = aggregate_minutes(rows, self.bar_minutes)
             for sym in chunk:
                 out[sym] = to_day_data(bars.get(sym, []), date, self.bar_minutes, session)
+            if self._final(t1):
+                self._save(built, {sym: _day_to_json(out[sym]) for sym in chunk})
         return out
 
     def estimate_day_data_cost(self, need: Dict[str, set]) -> float:
