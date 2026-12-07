@@ -1,8 +1,20 @@
 # Stocks-in-play scanner: backtest results and data limitations
 
-Run: `python -m tradeagent backtest --source databento --days 60 --end 2026-12-04 --max-cost 35 --out runs/bt-db-60d`,
-broken down with `python -m tradeagent inspect-backtest runs/bt-db-60d`.
-Period: 60 sessions, 2026-09-11 to 2026-12-04. Paper/backtest only: no order-execution or live-trading code was changed.
+Period: 60 sessions, 2026-09-11 to 2026-12-04, Databento data. Paper/backtest only: no
+order-execution or live-trading code was changed.
+
+| Run | Folder | What changed |
+|---|---|---|
+| v1 | `runs/bt-db-60d` | first run: flat 0.05% slippage, spread filter on the 09:25 list |
+| v2 | `runs/bt-db-60d-v2` | the three fixes below ([v2 section](#v2-after-the-three-fixes)) |
+
+**Status: no demonstrated edge.**
+- v1: the scanner arm lost money.
+- v2: it is slightly positive but within noise. Its lead over SPY + QQQ is about 0.2 standard
+  errors, and several things changed at once.
+- Next: a test on a fresh period, with hypotheses written down before running it (end of this document).
+
+The sections up to "Recommendations" describe v1.
 
 ## Question
 
@@ -141,3 +153,83 @@ names added per day) combined with generic entry/exit rules.
    - use a dataset with complete extended-hours trades and quotes (check Databento's other US
      equities products and their prices), or
    - make the first list at about 09:45 from regular-session data, which EQUS.MINI covers well.
+
+## v2: after the three fixes
+
+Changes (reasoned from v1's data problems, not tuned on its results):
+1. **Spread check moved to entry.** Pre-market lists are no longer filtered on spread. A new
+   entry, in either arm, needs a quote from the last 30 minutes with a spread under 0.3%.
+2. **Relative volume is unknown** when the usual volume in the window is under 10,000 shares.
+3. **Fills pay half the quoted spread plus 0.01% slippage per side** (the paper broker's existing
+   model, fed the latest quote) instead of a flat 0.05%.
+
+Side effects:
+- The offline decider gives one quality point only for spreads under 5 bps (a rule written for
+  crypto). Seeing real spreads, most small caps lose that point, so the gate passes far fewer of
+  their setups.
+- The gate's cost estimate now includes the spread.
+
+Runtime fell from about 3.5 hours to 23 minutes, with identical trades. The refreshes between
+15-minute trading steps cannot change a trade and are skipped, and each day's quotes come in one
+request.
+
+| | v1 SPY + QQQ | v2 SPY + QQQ | v1 Scanner | v2 Scanner |
+|---|---|---|---|---|
+| Trades | 22 | 37 | 244 | 119 |
+| Avg net per trade (± se) | +0.095% (± 0.089) | +0.098% (± 0.057) | −0.182% (± 0.088) | +0.135% (± 0.169) |
+| t | 1.1 | 1.7 | −2.1 | 0.8 |
+| Total / max drawdown | +0.42% / 0.19% | +0.72% / 0.15% | −7.36% / 7.88% | +2.48% / 3.36% |
+| Names on the 09:25 list | 2.0 | 2.0 | 1.8 | 15.0 |
+| Median quoted spread at entry | | 0.5 bps | | 14 bps |
+
+### Reading v2
+
+- **No difference between the arms:** the scanner leads by +0.04% per trade, about 0.2 standard errors.
+- **The flip from v1 cannot be attributed.** Five things changed together. The fewer, stricter
+  trades (244 to 119, plus 1,704 entries blocked for wide spreads) may explain more than the
+  selection fixes.
+- **Costs are realistic now and fall on the scanner:** about 0.19% per round trip against 0.035%
+  for SPY + QQQ. With 0.10% extra slippage per side the scanner arm turns negative.
+
+Slices of the v2 scanner arm:
+
+| Slice | Trades | Avg net | t |
+|---|---|---|---|
+| Long | 67 | +0.41% | 1.7 |
+| Short | 52 | −0.21% | −1.0 |
+| From the 09:25 list | 23 | +0.97% | 1.8 |
+| Added by intraday refreshes | 96 | −0.06% | −0.4 |
+| Entries 09:30–10:30 | 25 | +0.72% | 1.4 |
+| Entries after 14:00 | 15 | −0.22% | −1.0 |
+
+- **Shorts, intraday additions and late entries were also the weak slices in v1.**
+- **Slicing one sample many ways finds patterns by chance.** None of these is significant on
+  its own.
+- **The 09:25-list result rests on 23 trades.** One of them, LAES on 12-03, made +9.9%; without
+  it the slice averages about +0.56%.
+
+### Pre-market data is thinner than v1 suggested
+
+- 71% of the names ranked at 09:25 (72,542 of 101,912) had no pre-market trade in EQUS.MINI before
+  the 09:10 cutoff. Their gap is unknown and ranks at the bottom.
+- The usual pre-market volume of a 09:25 pick in the same window was a median of 173 shares, so
+  relative volume was unknown for 734 of 900 picks. The 09:25 list is in effect ranked by gap
+  among the minority of names with any pre-market print.
+- A gap measured from a few odd-lot prints can be a bad price.
+- Alpaca's free data comes from the full consolidated feed (all exchanges plus off-exchange
+  trades) and should be much fuller before the open. This is worth checking before trusting
+  anything about the 09:25 list.
+- Intraday, half of each refreshed top 15 (7.5 names on average) failed the 0.3% spread limit.
+
+## Hypotheses for the next test (fixed before running it)
+
+To be tested on sessions not used so far (for example the 60 before 2026-09-11), with the v2
+settings unchanged:
+
+- **H1:** the scanner arm's average net per trade is above SPY + QQQ's.
+- **H2:** a single variant chosen now from v1 and v2: long only, names from the 09:25 list only,
+  entries before 12:00. Its average net per trade is above zero.
+
+Nothing else is evaluated, so the result cannot be another pick among many slices. If H2 holds
+on fresh data, it would be worth paper trading. If it fails, the scanner's value lies in finding
+movers, not in this entry/exit logic.
