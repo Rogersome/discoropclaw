@@ -85,9 +85,13 @@ def load_trades(path: Path) -> List[dict]:
         for r in csv.DictReader(f):
             ts = dt.datetime.strptime(r["entry_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc).timestamp()
             te = dt.datetime.strptime(r["exit_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc).timestamp()
+            sp = [float(r[k]) for k in ("entry_spread_bps", "exit_spread_bps") if r.get(k) not in (None, "")]
             rows.append({**r, "entry_ts": ts, "hold_min": (te - ts) / 60, "date": ny_date(ts),
                          "minute": ny_minute(ts), "ret": float(r["ret_pct"]), "net": float(r["net_pct"]),
-                         "entry_px": float(r["entry_px"])})
+                         "entry_px": float(r["entry_px"]),
+                         "entry_spread": float(r["entry_spread_bps"]) if r.get("entry_spread_bps") else None,
+                         # half the spread is paid on each side, in percent
+                         "spread_cost": sum(sp) / 2 / 100})
     return rows
 
 
@@ -96,6 +100,7 @@ def _stats(rows: List[dict], cost_rt: float) -> str:
     if not n:
         return "0 trades"
     net = [r["net"] for r in rows]
+    cost_rt = cost_rt + sum(r["spread_cost"] for r in rows) / n
     mean = sum(net) / n
     sd = math.sqrt(sum((x - mean) ** 2 for x in net) / (n - 1)) if n > 1 else 0.0
     se = sd / math.sqrt(n) if n > 1 else None
@@ -123,10 +128,17 @@ def _price_bucket(px: float) -> str:
     return "< $10" if px < 10 else "$10-50" if px < 50 else "$50-200" if px <= 200 else "> $200"
 
 
+def _spread_bucket(bps: Optional[float]) -> str:
+    if bps is None:
+        return "no quote"
+    return "< 5 bps" if bps < 5 else "5-15 bps" if bps < 15 else "15-30 bps" if bps <= 30 else "> 30 bps"
+
+
 def inspect(run: Path) -> str:
     report = json.loads((run / "report.json").read_text(encoding="utf-8"))
     st = report.get("settings", {})
-    cost_rt = 2 * (float(st.get("slippage_pct", 0.05)) + float(st.get("fee_bps", 0.5)) / 100)
+    slip_used = float(st.get("slippage_pct", 0.05))
+    cost_rt = 2 * (slip_used + float(st.get("fee_bps", 0.5)) / 100)  # plus each trade's spread, if recorded
     out: List[str] = [f"# Backtest breakdown: {run}", ""]
 
     s = scans_summary(run / "scans.jsonl")
@@ -161,7 +173,8 @@ def inspect(run: Path) -> str:
     out.append("")
 
     trades = load_trades(run / "trades.csv")
-    out += ["## Trades", f"(costs per round trip in this run: {cost_rt:.3f}%)", ""]
+    spread_note = " plus half the quoted spread on each side" if st.get("spread_costs") else ""
+    out += ["## Trades", f"(costs per round trip in this run: fee and slippage {cost_rt:.3f}%{spread_note})", ""]
     for arm in ("current", "scanner"):
         rows = [r for r in trades if r["arm"] == arm]
         out.append(f"### {arm}")
@@ -172,7 +185,9 @@ def inspect(run: Path) -> str:
         out.append(f"- holding time: median {_f(_q([r['hold_min'] for r in rows], .5), 0)} min")
         for title, key in (("direction", lambda r: r["direction"]), ("exit", lambda r: r["exit"]),
                            ("entry time (New York)", lambda r: _time_bucket(r["minute"])),
-                           ("entry price", lambda r: _price_bucket(r["entry_px"]))):
+                           ("entry price", lambda r: _price_bucket(r["entry_px"])),
+                           *((("quoted spread at entry", lambda r: _spread_bucket(r["entry_spread"])),)
+                             if st.get("spread_costs") else ())):
             out.append(f"- by {title}:")
             for k, g in _bucket(rows, key).items():
                 out.append(f"    {k:<14} {_stats(g, cost_rt)}")
@@ -188,8 +203,9 @@ def inspect(run: Path) -> str:
         ranked = sorted(rows, key=lambda r: r["net"])
         out.append("- worst 5: " + ", ".join(f"{r['symbol']} {r['date']} {r['net']:+.2f}%" for r in ranked[:5]))
         out.append("- best 5: " + ", ".join(f"{r['symbol']} {r['date']} {r['net']:+.2f}%" for r in ranked[-5:][::-1]))
-        for slip in (0.0, 0.05, 0.10, 0.15):
-            net = [r["net"] + cost_rt - 2 * (slip + float(st.get("fee_bps", 0.5)) / 100) for r in rows]
-            out.append(f"- with {slip:.2f}% slippage per side: avg net {sum(net) / len(net):+.3f}%")
+        extra = " on top of the spread" if st.get("spread_costs") else ""
+        for slip in (0.0, 0.01, 0.05, 0.10, 0.15):
+            net = [r["net"] + 2 * (slip_used - slip) for r in rows]
+            out.append(f"- with {slip:.2f}% slippage per side{extra}: avg net {sum(net) / len(net):+.3f}%")
         out.append("")
     return "\n".join(out)

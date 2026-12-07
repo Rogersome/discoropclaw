@@ -109,6 +109,17 @@ class SyntheticHistory:
         half = 0.004 if symbol == "S05" else 0.0002
         return Quote(bars[-1].ts_close, px * (1 - half), px * (1 + half))
 
+    def session_quotes(self, symbols, date):
+        """The day's quotes, one per 5-minute bar close from 08:30 (like Databento's bbo-1m series)."""
+        self.calls += 1
+        dd = self._days.get(date, {})
+        out = {}
+        for s in symbols:
+            half = 0.004 if s == "S05" else 0.0002
+            out[s] = [Quote(b.ts_close, b.close * (1 - half), b.close * (1 + half))
+                      for b in (dd[s].bars if s in dd else ()) if b.ts_close >= ny_ts(date, "08:30")]
+        return out
+
     def splits(self, symbols, start, end):
         return {"S03": [self.dates[min(20, len(self.dates) - 1)]]} if "S03" in symbols else {}
 

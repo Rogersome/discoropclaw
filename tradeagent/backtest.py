@@ -3,8 +3,9 @@
 Both arms use the SAME entry/exit logic: setup templates (direction follows the ticker's gap or
 intraday move), the offline heuristic decider (language models are not backtested: cost, and
 they may remember history), the gate, Kelly sizing capped by the risk layer, stop/target/time
-brackets, no entries in the last minutes and a flatten before the close. Costs: a fee plus a
-configurable slippage per side (default 0.05%).
+brackets, no entries in the last minutes and a flatten before the close. Costs: a fee, half the
+quoted spread and a small slippage per side (or a flat slippage, with spread_costs off). A new entry
+needs a recent quote with a spread under the scanner's limit.
 
 Each arm has its own paper account. The scanner arm trades only names on the latest watchlist
 (open positions keep being managed after a name drops off). Every scan is logged with the same
@@ -35,8 +36,9 @@ from .risk import RiskGuardedBroker, RiskLayer
 from .scanner import (AssetInfo, DailyBar, Quote, TickerData, atr_pct, avg_dollar_volume, features,
                       filter_asset_type, filter_atr, filter_dollar_volume, filter_history, filter_price,
                       filter_symbol_lists,
-                      ny_ts, run_scan, scan_record, scan_schedule, truncate)
+                      ny_ts, run_scan, scan_record, scan_schedule, spread_pct, truncate)
 from .schema import Direction, SetupSpec
+from .state_engine import BookSnapshot
 from .universe import HistoryProvider, Session, minutes_to_close
 
 ARMS = ("current", "scanner")
@@ -46,7 +48,14 @@ ARMS = ("current", "scanner")
 class BacktestSettings:
     days: int = 60
     end: Optional[str] = None  # last session (default: the most recent completed one)
-    slippage_pct: float = 0.05  # per side, percent
+    # Fills pay half the quoted spread (latest quote before the fill) plus slippage_pct per side.
+    # Off: a flat slippage_pct per side and no spread (the first version of this backtest).
+    spread_costs: bool = True
+    # A new entry needs a quote from the last quote_max_age_min minutes with a spread under the
+    # scanner's max_spread_pct (both arms). Pre-market lists no longer filter on spread.
+    entry_spread_check: bool = True
+    quote_max_age_min: int = 30
+    slippage_pct: Optional[float] = None  # per side, percent; default 0.01 with spread_costs, else 0.05
     fee_bps: float = 0.5
     cash: float = 100_000.0
     baseline: Tuple[str, ...] = ("SPY", "QQQ")
@@ -55,12 +64,16 @@ class BacktestSettings:
     news: bool = False
     refresh_min: Optional[int] = None  # override the scanner's refresh interval (speed)
     history_sessions: int = 10  # days of 15-minute candles given to the trading agent
-    estimate_only: bool = False
+    estimate_only: bool = False  # price the intraday downloads (where the source supports it) and stop
     # Download the next day's bars while this one is simulated. None: when the data source says it
     # is safe to call from two threads. Changes only the speed, never the results.
-    prefetch: Optional[bool] = None  # price the intraday downloads (where the source supports it) and stop
+    prefetch: Optional[bool] = None
 
     def __post_init__(self):
+        if self.slippage_pct is None:
+            object.__setattr__(self, "slippage_pct", 0.01 if self.spread_costs else 0.05)
+        if self.quote_max_age_min < 1:
+            raise ValueError("quote_max_age_min must be >= 1")
         if self.days < 1 or self.slippage_pct < 0 or self.fee_bps < 0 or self.cash <= 0:
             raise ValueError("days >= 1, slippage_pct >= 0, fee_bps >= 0 and cash > 0 required")
 
@@ -262,7 +275,9 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
     equity_by_day: Dict[str, List[Tuple[str, float]]] = {arm: [] for arm in ARMS}
     names_per_day: Dict[str, List[int]] = {arm: [] for arm in ARMS}
     diagnostics: List[dict] = []
-    stats = {"quotes_fetched": 0, "spread_checked": 0, "scans": 0, "symbol_days": 0, "premarket_symbol_days": 0}
+    stats = {"quotes_fetched": 0, "spread_checked": 0, "scans": 0, "symbol_days": 0, "premarket_symbol_days": 0,
+             "entry_checks": 0, "entry_blocked_no_quote": 0, "entry_blocked_wide": 0}
+    spread_log: Dict[str, Dict[Tuple[str, int], float]] = {arm: {} for arm in ARMS}  # quoted spread at each step
     scans_path = out / "scans.jsonl"
     scans_path.write_text("", encoding="utf-8")
     news_all = None
@@ -288,10 +303,10 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
         log(f"  {d}: {len(cand[d])} candidates" + (f" (${spent:.2f} spent so far)" if spent is not None else ""))
         _simulate_day(d, sess[d], dates, dd, cand[d], amap, index, splits, profiles, c15, news_all, provider,
                       cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
-                      diagnostics, stats, scans_path, version)
+                      diagnostics, stats, scans_path, version, spread_log)
 
     # 5. report
-    trades = {arm: _collect_trades(agents[arm], bs.fee_bps) for arm in ARMS}
+    trades = {arm: _collect_trades(agents[arm], bs.fee_bps, spread_log[arm]) for arm in ARMS}
     report = {
         "period": [test_dates[0], test_dates[-1]], "sessions": len(test_dates),
         "settings": {k: v for k, v in dataclasses.asdict(bs).items() if k != "prefetch"},
@@ -299,6 +314,7 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
         "arms": {arm: {**arm_metrics(trades[arm], equity_by_day[arm], bs.cash, names_per_day[arm], bs.fee_bps),
                        "kill_switch_tripped": accounts[arm].risk.kill_latched} for arm in ARMS},
         "selection": _selection_summary(diagnostics),
+        "spread_at_entry_bps": {arm: _median([r["entry_spread_bps"] for r in trades[arm]]) for arm in ARMS},
         "data": {
             "assets_active": sum(a.status == "active" for a in assets),
             "assets_inactive": sum(a.status == "inactive" for a in assets),
@@ -315,6 +331,61 @@ def run_backtest(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConf
     }
     _write_outputs(out, report, trades)
     return report
+
+
+class _DayQuotes:
+    """One day's top-of-book quotes per symbol. With a source that returns the day's series
+    (session_quotes) each symbol is downloaded once; otherwise every lookup asks the source for the
+    latest quote before that time. Lookups only ever use quotes stamped strictly before the time
+    asked, and skip records without a valid bid and ask."""
+
+    def __init__(self, provider, date: str, stats: dict):
+        self.provider, self.date, self.stats = provider, date, stats
+        self.series: Dict[str, Tuple[List[int], List[Quote]]] = {}
+        self.asked: Dict[Tuple[str, int], Optional[Quote]] = {}
+
+    @staticmethod
+    def _valid(q: Optional[Quote]) -> bool:
+        return q is not None and q.bid > 0 and q.ask > q.bid
+
+    def load(self, symbols: Sequence[str]) -> None:
+        if not hasattr(self.provider, "session_quotes"):
+            return
+        missing = sorted({s for s in symbols if s not in self.series})
+        if not missing:
+            return
+        got = self.provider.session_quotes(missing, self.date)
+        for s in missing:
+            qs = sorted((q for q in got.get(s, ()) if self._valid(q)), key=lambda q: q.ts)
+            self.series[s] = ([q.ts for q in qs], qs)
+            self.stats["quotes_fetched"] += 1
+
+    def latest(self, sym: str, ts: int, max_age: Optional[int] = None) -> Optional[Quote]:
+        return self.latest_many([sym], ts, max_age).get(sym)
+
+    def latest_many(self, symbols: Sequence[str], ts: int, max_age: Optional[int] = None) -> Dict[str, Optional[Quote]]:
+        if not symbols:
+            return {}
+        out: Dict[str, Optional[Quote]] = {}
+        if hasattr(self.provider, "session_quotes"):
+            self.load(symbols)
+            for s in symbols:
+                times, qs = self.series[s]
+                k = bisect.bisect_left(times, ts) - 1  # strictly before ts
+                out[s] = qs[k] if k >= 0 else None
+        else:
+            ask = [s for s in symbols if (s, ts) not in self.asked]
+            if ask:
+                got = (self.provider.quotes_before(ask, ts) if hasattr(self.provider, "quotes_before")
+                       else {s: self.provider.quote_before(s, ts) for s in ask})
+                for s in ask:
+                    q = got.get(s)
+                    self.asked[(s, ts)] = q if self._valid(q) and q.ts < ts else None
+                    self.stats["quotes_fetched"] += 1
+            out = {s: self.asked[(s, ts)] for s in symbols}
+        if max_age is not None:
+            out = {s: (q if q is not None and ts - q.ts <= max_age else None) for s, q in out.items()}
+        return out
 
 
 class _Background:
@@ -341,11 +412,13 @@ class _Background:
 
 def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, profiles, c15, news_all, provider,
                   cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
-                  diagnostics, stats, scans_path, version):
+                  diagnostics, stats, scans_path, version, spread_log=None):
+    spread_log = spread_log if spread_log is not None else {arm: {} for arm in ARMS}
     i = dates.index(D)
     hist_dates = dates[max(0, i - max(cfg_pass.rvol_days, bs.history_sessions)):i]
     candle_hist = dates[max(0, i - bs.history_sessions):i]
-    quotes: Dict[str, Quote] = {}
+    dq = _DayQuotes(provider, D, stats)
+    max_age = bs.quote_max_age_min * 60
     pre_slots = (9 * 60 + 30 - 4 * 60) // cfg_pass.bar_minutes  # 04:00-09:30 in the volume profile
     for s in syms:
         x = dd.get(s)
@@ -353,7 +426,7 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             stats["symbol_days"] += 1
             stats["premarket_symbol_days"] += int(bool(x.profile) and x.profile[pre_slots - 1] > 0)
 
-    cur: Dict[str, TickerData] = {}  # each symbol's data for the day; replaced only when it gets a quote
+    cur: Dict[str, TickerData] = {}  # each symbol's data for the day, without quotes (built once)
 
     def td_for(sym: str) -> TickerData:
         td = cur.get(sym)
@@ -362,41 +435,36 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             td = cur[sym] = TickerData(
                 asset=amap[sym],
                 daily=regular_close_daily(index[sym].before(D, 60), c15.get(sym, {})) if sym in index else (),
-                bars=x.bars if x else (), quotes=(quotes[sym],) if sym in quotes else (),
+                bars=x.bars if x else (), quotes=(),
                 news=tuple((news_all or {}).get(sym, ())), split_dates=tuple(splits.get(sym, ())),
                 has_news_source=news_all is not None,
                 profiles=tuple((d, profiles[sym][d]) for d in hist_dates if d in profiles.get(sym, {})))
         return td
 
     def scan(as_of: int, phase: str, open_pos):
-        """Rank with spreads unknown, fetch quotes for the top names that have none yet, then rank
-        again with the spread filter enforced (names never checked fail it as 'spread unknown')."""
-        memo: dict = {}  # the second pass reuses the work for every symbol that got no new quote
+        """Rank with spreads unknown, take the latest quote before the cutoff for the top names, then
+        rank again with the spread filter enforced (names not checked fail it as 'spread unknown').
+        Before the open the spread is not filtered by default: it is checked at entry."""
+        memo: dict = {}  # the second pass reuses the work for every symbol that got no quote
         uni = {s: td_for(s) for s in syms}
         first = run_scan(as_of, uni, cfg_pass, open_pos, phase, memo=memo)
-        top = first.candidates[:bs.spread_check_top] if phase == "premarket" else first.candidates[:cfg_pass.top_n]
-        missing = [c["symbol"] for c in top if c["symbol"] not in quotes]
-        if missing and hasattr(provider, "quotes_before"):
-            got = provider.quotes_before(missing, first.cutoff)
-        else:
-            got = {s: provider.quote_before(s, first.cutoff) for s in missing}
-        for s in missing:
-            q = got.get(s)
-            quotes[s] = q if q is not None else Quote(first.cutoff - 1, 0.0, 0.0)  # "checked, no quote"
-            stats["quotes_fetched"] += 1
-            if s in cur:
-                cur[s] = dataclasses.replace(cur[s], quotes=(quotes[s],))
-        if missing:
-            uni = {s: td_for(s) for s in syms}
-        res = run_scan(as_of, uni, cfg_fail, open_pos, phase, memo=memo)
+        checks = phase != "premarket" or cfg_pass.premarket_max_spread_pct is not None
+        top = [c["symbol"] for c in (first.candidates[:bs.spread_check_top] if phase == "premarket"
+                                     else first.candidates[:cfg_pass.top_n])] if checks else []
+        got = dq.latest_many(top, first.cutoff, max_age)
+        stats["spread_checked"] += len(top)
+        quoted = {s: dataclasses.replace(uni[s], quotes=(got[s],)) for s in top if got.get(s) is not None}
+        res = run_scan(as_of, {**uni, **quoted}, cfg_fail, open_pos, phase, memo=memo)
         stats["scans"] += 1
         rec = scan_record(res, version, cfg_pass.log_exclusions == "all")
-        rec["backtest_note"] = ("spread checked only for top-ranked names (others excluded as 'spread unknown'); "
-                                "each quote is the latest before the scan's cutoff when it was first checked")
+        rec["backtest_note"] = ("spread checked for the top-ranked names only (others excluded as 'spread unknown'), "
+                                f"from the latest quote in the {bs.quote_max_age_min} min before the cutoff; "
+                                "pre-market lists are not filtered on spread unless premarket_max_spread_pct is set")
         with open(scans_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
         return res
 
+    dq.load([s for s in bs.baseline if s in dd])
     # scans: the last pre-market scan sets the opening list; intraday refreshes after that
     schedule = scan_schedule(D, cfg_pass, close_hhmm=session.close)
     pre = [x for x in schedule if x[1] == "premarket"][-1:]
@@ -412,6 +480,7 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             open_pos = sorted(s for s, a in agents["scanner"].items() if a.bracket is not None)
             res = scan(t, phase, open_pos)
             watch = {w["symbol"]: w["bias"] for w in res.watchlist}
+            dq.load(sorted(watch))  # their quotes are needed at the next trading step
             if phase == "premarket":
                 first_list = [w["symbol"] for w in res.watchlist if not w["kept_for_position"]]
                 for w in res.watchlist:
@@ -419,10 +488,32 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             continue
         mtc = minutes_to_close(t, session)
         sess_info = {"is_open": True, "minutes_to_close": mtc}
+
+        def market(arm: str, sym: str, block: Optional[str]):
+            """The quote the agent sees at t (its spread is paid on fills) and the entry check."""
+            q = dq.latest(sym, t) if (bs.spread_costs or bs.entry_spread_check) else None
+            book = None
+            if q is not None and bs.spread_costs:
+                book = BookSnapshot(q.ts, ((q.bid, 1.0),), ((q.ask, 1.0),))
+                spread_log[arm][(sym, t)] = (q.ask - q.bid) / ((q.ask + q.bid) / 2) * 1e4
+            a = agents[arm].get(sym)
+            if block is None and bs.entry_spread_check and (a is None or a.bracket is None):
+                stats["entry_checks"] += 1
+                if q is None or t - q.ts > max_age:
+                    stats["entry_blocked_no_quote"] += 1
+                    block = f"no quote in the last {bs.quote_max_age_min} min (spread unknown)"
+                else:
+                    sp = spread_pct((q,))
+                    if sp is None or sp > cfg_pass.max_spread_pct:
+                        stats["entry_blocked_wide"] += 1
+                        block = f"spread {sp:.3f}% > {cfg_pass.max_spread_pct}%" if sp is not None else "no valid quote"
+            return book, block
+
         # scanner arm: names on the latest watchlist, plus any open position
         for sym in sorted(set(watch) | {s for s, a in agents["scanner"].items() if a.bracket is not None}):
+            book, block = market("scanner", sym, None if sym in watch else "not on the watchlist")
             _step(agents["scanner"], accounts["scanner"], sym, watch.get(sym, "none"), t, D, candle_hist, c15, dd,
-                  acfg, templates, sess_info, None if sym in watch else "not on the watchlist")
+                  acfg, templates, sess_info, block, book)
         # current arm: the fixed tickers, direction from their own move today
         for sym in bs.baseline:
             if sym not in dd:
@@ -430,8 +521,9 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             td = truncate(td_for(sym), t - cfg_pass.data_lag_min * 60, D)
             f, _ = features(td, D, t - cfg_pass.data_lag_min * 60, "intraday", cfg_pass)
             b = "none" if f.get("change") in (None, 0) else ("long" if f["change"] > 0 else "short")
+            book, block = market("current", sym, None)
             _step(agents["current"], accounts["current"], sym, b, t, D, candle_hist, c15, dd, acfg, templates,
-                  sess_info, None)
+                  sess_info, block, book)
     for sym in bs.baseline:
         if sym in dd:
             diagnostics.append(_diag(D, "current", sym, dd, session, {}))
@@ -442,7 +534,7 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
         equity_by_day[arm].append((D, accounts[arm].broker.equity({k: v for k, v in marks.items() if v})))
 
 
-def _step(agents, account, sym, bias, t, D, candle_hist, c15, dd, acfg, templates, sess_info, block):
+def _step(agents, account, sym, bias, t, D, candle_hist, c15, dd, acfg, templates, sess_info, block, book=None):
     a = agents.get(sym)
     if a is None:
         a = Agent(acfg, sym, instantiate(templates, sym, bias), HeuristicDecider(), account, Escalator(None),
@@ -458,7 +550,7 @@ def _step(agents, account, sym, bias, t, D, candle_hist, c15, dd, acfg, template
         return  # no candle closed at t for this name (no trades in that window)
     a.session = sess_info
     a.entry_block_reason = block
-    a.on_candle(t, candles)
+    a.on_candle(t, candles, book)
 
 
 def _diag(D, arm, sym, dd, session, feats) -> dict:
@@ -486,11 +578,15 @@ def _selection_summary(diag: List[dict]) -> dict:
     return out
 
 
-def _collect_trades(agents: Dict[str, Agent], fee_bps: float) -> List[dict]:
+def _collect_trades(agents: Dict[str, Agent], fee_bps: float,
+                    spreads: Optional[Dict[Tuple[str, int], float]] = None) -> List[dict]:
     rows = []
+    spreads = spreads or {}
     for sym, a in sorted(agents.items()):
         for t in a.journal.read("trades"):
-            rows.append({"symbol": sym, **t, "net": t["ret"] - 2 * fee_bps / 1e4})
+            rows.append({"symbol": sym, **t, "net": t["ret"] - 2 * fee_bps / 1e4,
+                         "entry_spread_bps": spreads.get((sym, t["entry_ts"])),
+                         "exit_spread_bps": spreads.get((sym, t["exit_ts"]))})
     return sorted(rows, key=lambda r: (r["entry_ts"], r["symbol"]))
 
 
@@ -499,14 +595,23 @@ def _write_outputs(out: Path, report: dict, trades: Dict[str, List[dict]]) -> No
     with open(out / "trades.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["arm", "symbol", "setup", "direction", "entry_utc", "entry_px", "exit_utc", "exit_px", "exit",
-                    "ret_pct", "net_pct"])
+                    "ret_pct", "net_pct", "entry_spread_bps", "exit_spread_bps"])
         for arm, rows in trades.items():
             for r in rows:
                 iso = lambda ts: dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
                 w.writerow([arm, r["symbol"], r["setup"], r["direction"], iso(r["entry_ts"]), r["entry_px"],
                             iso(r["exit_ts"]), r["exit_px"], r["exit"], round(r["ret"] * 100, 4),
-                            round(r["net"] * 100, 4)])
+                            round(r["net"] * 100, 4), _r2(r.get("entry_spread_bps")), _r2(r.get("exit_spread_bps"))])
     (out / "report.md").write_text(report_markdown(report), encoding="utf-8")
+
+
+def _median(values):
+    v = sorted(x for x in values if x is not None)
+    return v[len(v) // 2] if v else None
+
+
+def _r2(x):
+    return "" if x is None else round(x, 2)
 
 
 def _premarket_note(d: dict) -> str:
@@ -533,7 +638,10 @@ def report_markdown(r: dict) -> str:
         "Same entry/exit logic in both arms: setup templates following the day's direction, the offline "
         "heuristic decider, the gate, risk-capped sizing, stop/target/time exits, flat "
         f"{s['flatten_minutes_before_close']} min before the close. Costs: {s['fee_bps']} bps fee + "
-        f"{s['slippage_pct']}% slippage per side.", "",
+        + (f"half the quoted spread + {s['slippage_pct']}% slippage per side." if s.get("spread_costs")
+           else f"{s['slippage_pct']}% slippage per side (flat, no spread).")
+        + (f" A new entry needs a quote from the last {s.get('quote_max_age_min', 30)} min with a spread under the "
+           f"scanner's limit." if s.get("entry_spread_check") else ""), "",
         "| | Current (SPY + QQQ) | Scanner watchlist |", "|---|---|---|",
         f"| Trades | {a['trades']} | {b['trades']} |",
         f"| Win rate (net) | {_fmt(a['win_rate'] and a['win_rate'] * 100, 1, '%')} | {_fmt(b['win_rate'] and b['win_rate'] * 100, 1, '%')} |",
@@ -565,7 +673,14 @@ def report_markdown(r: dict) -> str:
         (f"- Estimated data cost of this run: ${r['data']['estimated_cost_usd']:.2f}."
          if r["data"].get("estimated_cost_usd") is not None else ""),
         f"- Feed: {r['data']['feed']}, with a {r['data']['data_lag_min']}-minute data lag in every scan.",
-        f"- Spreads were checked only for the top-ranked names ({r['data']['quotes_fetched']} quotes fetched).",
+        f"- Spreads: checked at each scan for the top-ranked names ({r['data'].get('spread_checked', 0)} checks)"
+        + (f"; at entry, {r['data'].get('entry_checks', 0)} checks of flat names blocked "
+           f"{r['data'].get('entry_blocked_no_quote', 0)} for no recent quote and "
+           f"{r['data'].get('entry_blocked_wide', 0)} for a wide spread"
+           if r["settings"].get("entry_spread_check") else "")
+        + (f". Median quoted spread at entry: current {_fmt(r.get('spread_at_entry_bps', {}).get('current'), 1)} bps, "
+           f"scanner {_fmt(r.get('spread_at_entry_bps', {}).get('scanner'), 1)} bps." if r["settings"].get("spread_costs")
+           else "."),
         _premarket_note(r["data"]),
         "- Halts are not modelled (no halt history on the free plan), and today's 'tradable' flag is ignored "
         "for past dates (it would remove every delisted name).",

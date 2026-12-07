@@ -527,6 +527,24 @@ class DatabentoHistory:
                     best[sym] = Quote(int(t), float(bid), float(ask))
         return {s: best.get(s) for s in symbols}
 
+    def session_quotes(self, symbols: Sequence[str], date: str) -> Dict[str, List[Quote]]:
+        """Top of book sampled each minute from 08:30 to the close, for several symbols: one request
+        per symbol per day instead of one per check. Callers use only quotes stamped before the
+        time they act at (the backtest's _DayQuotes does)."""
+        session = self._sessions.get(date) or Session(date)
+        t0 = ny_ts(date, "08:30")
+        t1, _ = self._clamp(self.intraday_dataset, "bbo-1m", ny_ts(date, session.close or "16:00"))
+        out: Dict[str, List[Quote]] = {s: [] for s in symbols}
+        for chunk in self._chunks(symbols):
+            params = dict(dataset=self.intraday_dataset, schema="bbo-1m", symbols=chunk, stype_in="raw_symbol",
+                          start=self._iso(t0), end=self._iso(t1))
+            for sym, t, bid, ask in self._fetch("bbo_day", params, bbo_rows, keep=self._final(t1)):
+                if sym in out and bid and ask and not (math.isnan(bid) or math.isnan(ask)) and ask > bid > 0:
+                    out[sym].append(Quote(int(t), float(bid), float(ask)))
+        for qs in out.values():
+            qs.sort(key=lambda q: q.ts)
+        return out
+
     def quote_before(self, symbol: str, ts: int) -> Optional[Quote]:
         return self.quotes_before([symbol], ts).get(symbol)
 

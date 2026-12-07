@@ -119,3 +119,51 @@ def test_inspect_backtest_breaks_the_run_down(tmp_path):
     assert "## Watchlists" in text and "09:25 pre-market list" in text and "Intraday refreshes" in text
     assert "### scanner" in text and "by direction:" in text and "with 0.15% slippage per side" in text
     assert "## Pre-market picks (09:25 list)" in text and "Relative volume: median" in text
+
+
+def test_day_quotes_never_look_ahead_and_respect_age():
+    from tradeagent.backtest import _DayQuotes
+    from tradeagent.scanner import Quote
+
+    class Series:
+        def session_quotes(self, symbols, date):
+            return {s: [Quote(100, 9.9, 10.1), Quote(200, 0.0, 0.0), Quote(300, 9.95, 10.05), Quote(400, 5, 50)]
+                    for s in symbols}
+
+    class PerLookup:
+        def __init__(self):
+            self.asked = []
+
+        def quote_before(self, symbol, ts):
+            self.asked.append(ts)
+            return Quote(ts - 10, 9.9, 10.1) if ts > 150 else None
+
+    stats = {"quotes_fetched": 0}
+    dq = _DayQuotes(Series(), "2026-10-01", stats)
+    assert dq.latest("A", 300).ts == 100  # strictly before 300; the invalid 200 quote is skipped
+    assert dq.latest("A", 301).ts == 300 and dq.latest("A", 100) is None
+    assert dq.latest("A", 1000, max_age=60) is None and dq.latest("A", 1000).ts == 400
+    assert stats["quotes_fetched"] == 1  # one download per symbol per day
+    p = PerLookup()
+    dq = _DayQuotes(p, "2026-10-01", stats)
+    assert dq.latest("A", 100) is None and dq.latest("A", 200).ts == 190
+    dq.latest("A", 200)
+    assert p.asked == [100, 200]  # each (symbol, time) asked once
+
+
+def test_entries_need_a_tight_recent_quote_and_fills_pay_the_spread(tmp_path):
+    """S05 always quotes 0.8% wide: it may make a pre-market list (spreads are no longer filtered
+    there) but never gets a new entry. Every trade records the spread it paid."""
+    import csv
+
+    r = _run(tmp_path, SyntheticHistory())
+    rows = list(csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8")))
+    assert rows and not [x for x in rows if x["symbol"] == "S05"]
+    assert all(float(x["entry_spread_bps"]) == pytest.approx(4.0, abs=0.01) for x in rows)  # synthetic 0.04% wide
+    d = r["data"]
+    assert d["entry_checks"] > 0 and d["entry_blocked_wide"] > 0  # S05 reached a list and was stopped
+    assert "half the quoted spread + 0.01% slippage per side" in (tmp_path / "report.md").read_text()
+    flat = _run(tmp_path / "flat", SyntheticHistory(), spread_costs=False, entry_spread_check=False)
+    assert flat["settings"]["slippage_pct"] == 0.05
+    rows = list(csv.DictReader(open(tmp_path / "flat" / "trades.csv", encoding="utf-8")))
+    assert rows and all(x["entry_spread_bps"] == "" for x in rows)

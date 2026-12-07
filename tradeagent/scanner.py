@@ -236,7 +236,8 @@ def _profile_window(profile: Sequence[float], bar_minutes: int, start_hhmm: str,
 
 
 def time_of_day_rvol(td: TickerData, scan_date: str, cutoff: int, start_hhmm: str,
-                     days: int, min_days: int, bar_minutes: int = 5) -> Tuple[Optional[float], dict]:
+                     days: int, min_days: int, bar_minutes: int = 5,
+                     min_baseline: float = 0.0) -> Tuple[Optional[float], dict]:
     """Volume from `start_hhmm` up to the cutoff's clock time today, divided by the average
     volume over the SAME clock window on each of the previous `days` sessions. Never compares a
     partial day with full-day volume. Sessions with no data at all count as missing."""
@@ -259,6 +260,9 @@ def time_of_day_rvol(td: TickerData, scan_date: str, cutoff: int, start_hhmm: st
     info = {"window": f"{start_hhmm}-{_hm(end_min)}", "today_volume": today_vol,
             "baseline_days": len(base), "baseline_mean": (sum(base) / len(base)) if base else None}
     if len(base) < min_days or not base or sum(base) <= 0:
+        return None, info
+    if sum(base) / len(base) < min_baseline:
+        info["unknown_because"] = f"usual volume in this window under {min_baseline:,.0f} shares"
         return None, info
     return today_vol / (sum(base) / len(base)), info
 
@@ -368,12 +372,17 @@ def filter_atr(atr: Optional[float], cfg: ScannerConfig) -> FilterResult:
     return FilterResult("atr_pct", ok, atr, "" if ok else f"ATR {atr:.2f}% outside {cfg.min_atr_pct}-{cfg.max_atr_pct}%")
 
 
-def filter_spread(spread: Optional[float], cfg: ScannerConfig) -> FilterResult:
+def filter_spread(spread: Optional[float], cfg: ScannerConfig, phase: str = "intraday") -> FilterResult:
+    limit = cfg.max_spread_pct
+    if phase == "premarket":
+        if cfg.premarket_max_spread_pct is None:
+            return FilterResult("spread_pct", True, spread, "not checked before the open (checked at entry)")
+        limit = cfg.premarket_max_spread_pct
     if spread is None:
         ok = cfg.spread_missing == "pass"
         return FilterResult("spread_pct", ok, None, "no quote (spread unknown)")
-    ok = spread <= cfg.max_spread_pct
-    return FilterResult("spread_pct", ok, spread, "" if ok else f"spread {spread:.3f}% > {cfg.max_spread_pct}%")
+    ok = spread <= limit
+    return FilterResult("spread_pct", ok, spread, "" if ok else f"spread {spread:.3f}% > {limit}%")
 
 
 def filter_halted(td: TickerData, cutoff: int, scan_date: str, cfg: ScannerConfig) -> FilterResult:
@@ -392,17 +401,18 @@ def filter_halted(td: TickerData, cutoff: int, scan_date: str, cfg: ScannerConfi
     return FilterResult("halted", True, None)
 
 
-def stage1(td: TickerData, scan_date: str, cutoff: int, cfg: ScannerConfig) -> Tuple[bool, List[FilterResult], dict]:
+def stage1(td: TickerData, scan_date: str, cutoff: int, cfg: ScannerConfig,
+           phase: str = "intraday") -> Tuple[bool, List[FilterResult], dict]:
     """All Stage 1 filters, cheapest first. Stops at the first failure."""
     ok, results, values = _stage1_before_spread(td, scan_date, cutoff, cfg)
-    return _with_spread(td, cfg, results, values) if ok else (ok, results, values)
+    return _with_spread(td, cfg, results, values, phase) if ok else (ok, results, values)
 
 
 def _with_spread(td: TickerData, cfg: ScannerConfig, results: List[FilterResult],
-                 values: dict) -> Tuple[bool, List[FilterResult], dict]:
+                 values: dict, phase: str = "intraday") -> Tuple[bool, List[FilterResult], dict]:
     """The last Stage 1 filter. Kept apart because it is the only one that depends on quotes and
     on what to do without one, so a second pass with new quotes can reuse everything else."""
-    r = filter_spread(spread_pct(td.quotes), cfg)
+    r = filter_spread(spread_pct(td.quotes), cfg, phase)
     values = dict(values)
     if r.value is not None:
         values[r.name] = r.value
@@ -446,14 +456,14 @@ def features(td: TickerData, scan_date: str, cutoff: int, phase: str, cfg: Scann
     cat = catalyst_flag(td, cutoff, cfg.catalyst_lookback_hours)
     if phase == "premarket":
         rvol, info = time_of_day_rvol(td, scan_date, cutoff, cfg.premarket_start, cfg.rvol_days,
-                                      cfg.rvol_min_days, cfg.bar_minutes)
+                                      cfg.rvol_min_days, cfg.bar_minutes, cfg.rvol_min_baseline_volume)
         gap = None if split_today else pct_change(price_now, pc)
         detail["rvol"] = info
         return {"gap": gap, "rvol": rvol, "catalyst": cat}, detail
     open_bar = [b for b in td.bars if b.ts_open == ny_ts(scan_date, "09:30")]
     gap = None if split_today or not open_bar else pct_change(open_bar[0].open, pc)
     rvol, info = time_of_day_rvol(td, scan_date, cutoff, "09:30", cfg.rvol_days, cfg.rvol_min_days,
-                                  cfg.bar_minutes)
+                                  cfg.bar_minutes, cfg.rvol_min_baseline_volume)
     change = None if split_today else pct_change(price_now, pc)
     detail["rvol"] = info
     return {"change": change, "rvol": rvol, "gap": gap, "catalyst": cat}, detail
@@ -524,8 +534,8 @@ class ScanResult:
 
 def _sig_without_spread(cfg: ScannerConfig) -> str:
     d = cfg.to_dict()
-    d.pop("spread_missing", None)
-    d.pop("max_spread_pct", None)
+    for k in ("spread_missing", "max_spread_pct", "premarket_max_spread_pct"):
+        d.pop(k, None)
     return json.dumps(d, sort_keys=True, default=str)
 
 
@@ -560,7 +570,7 @@ def run_scan(as_of: int, universe: Mapping[str, TickerData], cfg: ScannerConfig,
                 memo[sym] = m
         td, (ok, results, values) = m[2], m[3]
         if ok:
-            ok, results, values = _with_spread(td, cfg, results, values)
+            ok, results, values = _with_spread(td, cfg, results, values, phase)
         if ok:
             survivors[sym] = td
             values_by[sym] = values

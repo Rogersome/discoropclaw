@@ -227,7 +227,7 @@ def universe():
 
 
 def test_run_scan_ranks_filters_and_explains():
-    res = run_scan(AS_OF, universe(), dataclasses.replace(CFG, top_n=2))
+    res = run_scan(AS_OF, universe(), dataclasses.replace(CFG, top_n=2, premarket_max_spread_pct=0.3))
     assert res.phase == "premarket" and res.cutoff == AS_OF - 15 * 60
     assert res.symbols() == ["GAPUP", "GAPDN"]
     w = {x["symbol"]: x for x in res.watchlist}
@@ -381,3 +381,28 @@ def test_asset_type_uses_cfi_when_known(cfi, passes, why):
     assert r.passed is passes and why in r.reason
     if not passes and cfi.startswith(("C", "D")):
         assert "by CFI" in r.reason
+
+
+def test_premarket_spreads_are_checked_at_entry_by_default():
+    """Before the open spreads are wide and often unquoted: by default the pre-market list does
+    not filter on them (the backtest checks the spread when a trade would be placed)."""
+    res = run_scan(AS_OF, universe(), CFG)
+    assert "WIDE" not in res.excluded
+    c = next(c for c in res.candidates if c["symbol"] == "WIDE")
+    assert c["filters"]["spread_pct"] > CFG.max_spread_pct  # still measured and logged
+    r = filter_spread(None, CFG, "premarket")
+    assert r.passed and r.reason.startswith("not checked before the open")
+    assert not filter_spread(0.5, CFG, "intraday").passed  # during the session the limit applies
+    assert not filter_spread(0.5, dataclasses.replace(CFG, premarket_max_spread_pct=0.4), "premarket").passed
+    assert filter_spread(0.35, dataclasses.replace(CFG, premarket_max_spread_pct=0.4), "premarket").passed
+
+
+def test_rvol_is_unknown_when_the_usual_volume_is_tiny():
+    """A ratio of tiny numbers is noise: under rvol_min_baseline_volume the feature is unknown."""
+    td = make_stock("THINPM", pm_vol=10.0, today_pm_vol=5000.0)
+    cutoff = AS_OF - 15 * 60
+    t = truncate(td, cutoff, SCAN_DATE)
+    rv, info = time_of_day_rvol(t, SCAN_DATE, cutoff, "04:00", 20, 10)
+    assert rv is not None and rv > 100  # without the guard: a huge ratio
+    rv, info = time_of_day_rvol(t, SCAN_DATE, cutoff, "04:00", 20, 10, min_baseline=10_000)
+    assert rv is None and "under 10,000 shares" in info["unknown_because"]

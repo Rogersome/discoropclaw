@@ -133,6 +133,8 @@ symbol directory. Example: `python -m tradeagent backtest --source databento --d
 
 Results of the 60-session Databento run, with its data limitations: [docs/scanner_backtest_results.md](docs/scanner_backtest_results.md). `python -m tradeagent inspect-backtest <run>` breaks any run down.
 
+Costs and spreads (since the first results): fills pay half the latest quoted spread plus 0.01% slippage per side, a new entry needs a quote from the last 30 minutes with a spread under the scanner's limit, pre-market lists are not filtered on spread (`premarket_max_spread_pct` to change that), and relative volume is unknown when the usual volume in the window is under `rvol_min_baseline_volume` shares. `--flat-slippage` and `--no-entry-spread-check` restore the first version's cost model.
+
 The backtest compares the current selection (SPY + QQQ) with the scanner's watchlist using the
 same entry and exit logic (`config/setups_scanner.json` templates, the offline heuristic decider,
 the gate, risk limits, flat 15 minutes before the close) and 0.05% slippage per side (configurable).

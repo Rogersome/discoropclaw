@@ -6,6 +6,7 @@
   "max_daily_staleness_days": 5,
   "max_spread_pct": 0.3,
   "spread_missing": "fail",
+  "premarket_max_spread_pct": null,
   "atr_days": 14,
   "min_atr_pct": 1.5,
   "max_atr_pct": 12.0,
@@ -62,6 +63,7 @@
   "exclude_symbols": [],
   "rvol_days": 20,
   "rvol_min_days": 10,
+  "rvol_min_baseline_volume": 10000.0,
   "premarket_start": "04:00",
   "premarket_scan_times": [
     "09:00",

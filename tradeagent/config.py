@@ -184,6 +184,11 @@ class ScannerConfig:
     max_daily_staleness_days: int = 5  # last daily bar older than this (calendar days): stale or delisted
     max_spread_pct: float = 0.3
     spread_missing: str = "fail"  # no quote available: "fail" or "pass" (logged as unknown either way)
+    # Before the open, spreads are wide and often unquoted, so by default the pre-market list does
+    # not filter on spread: the spread is checked when a trade would be placed (backtest: the
+    # latest quote before the entry must be under max_spread_pct). A number here filters the
+    # pre-market list with its own, usually wider, limit.
+    premarket_max_spread_pct: Optional[float] = None
     atr_days: int = 14
     min_atr_pct: float = 1.5
     max_atr_pct: float = 12.0
@@ -217,6 +222,9 @@ class ScannerConfig:
     # Stage 2: pre-market ranking
     rvol_days: int = 20
     rvol_min_days: int = 10
+    # Relative volume is unknown, not a huge ratio, when the usual volume in the same clock window
+    # is below this many shares (thin pre-market history makes ratios of tiny numbers).
+    rvol_min_baseline_volume: float = 10_000.0
     premarket_start: str = "04:00"
     premarket_scan_times: List[str] = field(default_factory=lambda: [
         "09:00", "09:05", "09:10", "09:15", "09:20", "09:25"])
@@ -266,6 +274,10 @@ class ScannerConfig:
             raise ValueError("rvol_min_days cannot exceed rvol_days")
         if self.data_lag_min < 0:
             raise ValueError("data_lag_min must be >= 0")
+        if self.premarket_max_spread_pct is not None and self.premarket_max_spread_pct <= 0:
+            raise ValueError("premarket_max_spread_pct must be > 0, or null to check spreads at entry")
+        if self.rvol_min_baseline_volume < 0:
+            raise ValueError("rvol_min_baseline_volume must be >= 0")
         if self.data_feed not in ("sip", "iex", "delayed_sip"):
             raise ValueError("data_feed must be sip, iex or delayed_sip")
         for t in [self.premarket_start, self.intraday_end, *self.premarket_scan_times]:
