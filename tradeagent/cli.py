@@ -396,7 +396,7 @@ def cmd_paper_scanner(args) -> int:
     scfg = ScannerConfig.load(args.scanner)
     acfg = AgentConfig.load(args.config)
     templates = load_templates(args.setups)
-    run_dir = Path(args.run_dir or f"runs/forward-{args.mode}")
+    run_dir = Path(args.run_dir or f"runs/forward-{args.mode}" + ("-alpaca" if args.broker == "alpaca-paper" else ""))
     try:
         history = AlpacaHistory(args.cache or "cache/alpaca", feed="sip", bar_minutes=scfg.bar_minutes)
         n = len(AlpacaFeed("SPY", 900).candles())
@@ -405,6 +405,20 @@ def cmd_paper_scanner(args) -> int:
         print(ALPACA_HINT, file=sys.stderr)
         return 1
     print(f"Alpaca OK ({n} SPY candles from the live IEX feed).")
+    broker = None
+    if args.broker == "alpaca-paper":
+        from .alpaca_broker import AlpacaPaperBroker
+
+        try:
+            broker = AlpacaPaperBroker()
+        except Exception as e:
+            print(f"Cannot use the Alpaca paper account: {e}", file=sys.stderr)
+            return 1
+        print(f"Orders go to Alpaca's PAPER account (fake money, real order handling): equity "
+              f"${broker.account_equity:,.2f}. The bot treats that paper account as its own.")
+        left = broker.close_all("left over from an earlier run")
+        if left:
+            print("  (outside market hours these closing orders wait for the next open)")
     if args.decider == "heuristic":
         decider_factory = HeuristicDecider
         print("Decider: offline heuristic (free; the same as in the backtest).")
@@ -413,10 +427,12 @@ def cmd_paper_scanner(args) -> int:
         print(f"Decider: {args.decider}. Each listed name asks it once per 15-minute candle: with 15 names "
               f"that is about 400 calls a day, billed to your API account.")
     ft = ForwardTest(history, scfg, acfg, templates, ForwardSettings(mode=args.mode, cash=args.cash), run_dir,
-                     AlpacaFeed, decider_factory)
+                     AlpacaFeed, decider_factory, broker=broker)
     rules = ("the 09:25 list's long names, long only, new entries before 12:00 (hypothesis H2)" if args.mode == "h2"
              else "the watchlist refreshed every 15 minutes, both directions")
-    print(f"Forward test in {run_dir}: {rules}. Paper only: fills are simulated and no order is sent.\n"
+    where = ("orders go to Alpaca's paper account" if broker is not None
+             else "fills are simulated and no order is sent")
+    print(f"Forward test in {run_dir}: {rules}. Paper only: {where}.\n"
           f"Times are New York. It scans at 09:25 and decides at each 15-minute candle close; after the close it "
           f"writes {run_dir / 'trades.csv'}. Ctrl+C to stop, the same command to continue. "
           f"Create {run_dir / 'KILL'} to stop new entries.")
@@ -643,6 +659,8 @@ def main(argv=None) -> int:
     fw.add_argument("--run-dir", default=None, help="default: runs/forward-<mode>")
     fw.add_argument("--cash", type=float, default=100_000.0)
     fw.add_argument("--decider", choices=["heuristic", "claude"], default="heuristic")
+    fw.add_argument("--broker", choices=["simulated", "alpaca-paper"], default="simulated",
+                    help="alpaca-paper: send the orders to your Alpaca PAPER account (never a live one)")
     fw.add_argument("--scanner", default=str(ROOT / "config" / "scanner_us.json"))
     fw.add_argument("--config", default=str(ROOT / "config" / "agent_us.json"))
     fw.add_argument("--setups", default=str(ROOT / "config" / "setups_scanner.json"))

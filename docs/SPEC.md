@@ -1,6 +1,8 @@
 # tradeagent: spec, architecture and build plan
 
 Status: paper trading only. There is no live exchange adapter in this repo, on purpose (see "Live gate").
+For US stocks, `tradeagent/alpaca_broker.py` sends orders to Alpaca's **paper** account (fake
+money, real order handling). It is fixed to the paper endpoint and refuses live keys.
 
 The original brief asked for this to be built through AgenKit (agenkit.xyz). That site did not
 resolve from the build environment and a web search could not confirm what it is, so nothing was
@@ -168,4 +170,6 @@ Paper only. To run: see `README.md`.
 4. A live `Broker` implementation written, reviewed and tested against the exchange sandbox.
 5. The operator signs off in writing on the risk limits.
 
-None of these are met today.
+None of these are met today. For US stocks, item 4 has a paper-only step: the Alpaca paper broker
+(`paper-scanner --broker alpaca-paper`), approved by the operator on 2026-12-07 for paper use.
+Pointing it at a live account is a separate change that needs a new review.

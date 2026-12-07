@@ -78,7 +78,7 @@ class ForwardSettings:
 class ForwardTest:
     def __init__(self, history, scfg: ScannerConfig, acfg: AgentConfig, templates: Sequence[dict],
                  fs: ForwardSettings, run_dir, feed_factory: Callable, decider_factory: Callable = HeuristicDecider,
-                 log: Callable[[str], None] = print, scanner: Callable = scan_at):
+                 log: Callable[[str], None] = print, scanner: Callable = scan_at, broker=None):
         from .cli import load_risk
 
         self.history, self.scfg, self.templates, self.fs = history, scfg, list(templates), fs
@@ -88,8 +88,13 @@ class ForwardTest:
         self.feed_factory, self.decider_factory, self.log, self.scanner = feed_factory, decider_factory, log, scanner
         self.arm = fs.mode
         self.risk = load_risk(self.acfg, self.run_dir)
-        cash = self._saved_cash()
-        self.account = RiskGuardedBroker(PaperBroker(cash if cash is not None else fs.cash, self.acfg.costs), self.risk)
+        # simulated fills by default; or an order-taking broker (Alpaca's paper account), which keeps
+        # its own cash and positions
+        self.external = broker is not None
+        if broker is None:
+            cash = self._saved_cash()
+            broker = PaperBroker(cash if cash is not None else fs.cash, self.acfg.costs)
+        self.account = RiskGuardedBroker(broker, self.risk)
         self.agents: Dict[str, Agent] = {}
         self.feeds: Dict[str, object] = {}
         self.spreads: Dict[tuple, float] = {}  # (symbol, step time) -> quoted spread in bps
@@ -111,6 +116,8 @@ class ForwardTest:
         return float(json.loads(p.read_text(encoding="utf-8"))["cash"]) if p.exists() else None
 
     def _save_cash(self) -> None:
+        if self.external:
+            return  # the broker keeps the account
         if any(p.qty for p in self.account.broker.positions.values()):
             return  # only when flat, so the saved cash is the whole account
         self._account_path().write_text(json.dumps({"cash": self.account.broker.cash, "day": self.day}),
@@ -171,6 +178,13 @@ class ForwardTest:
     def step(self, t: int) -> None:
         from .cli import save_risk, summary_line
 
+        b = self.account.broker
+        if hasattr(b, "refresh"):
+            try:
+                b.refresh()  # positions and cash as the broker has them
+            except Exception as e:
+                self.log(f"  broker sync failed ({type(e).__name__}: {e}); skipped this step")
+                return
         mtc = (self.close_ts - t) / 60 if self.close_ts else None
         session = {"is_open": True, "minutes_to_close": mtc}
         h2_end = ny_ts(self.day, self.fs.h2_entry_end)
@@ -211,6 +225,10 @@ class ForwardTest:
                     k = reason_label((g.get("reasons") or ["?"])[0])
                     self.why_not[k] = self.why_not.get(k, 0) + 1
         self.last_step = t
+        if hasattr(b, "close_all") and self.close_ts and self.close_ts - t <= 15 * 60:
+            left = b.close_all("safety close before the end of the day")  # the agents flatten first
+            if left:
+                self.log(f"  safety close: {', '.join(left)} were still open")
         if self.why_not or self.fired:
             why = ", ".join(f"{k} {v}" for k, v in sorted(self.why_not.items(), key=lambda kv: -kv[1]))
             self.log(f"  today so far: {self.fired} entries; setups not taken because: {why or 'none'}")

@@ -141,7 +141,16 @@ Costs and spreads (since the first results): fills pay half the latest quoted sp
 ```
 python -m tradeagent paper-scanner                 # H2: the 09:25 list's long names, entries before 12:00
 python -m tradeagent paper-scanner --mode scanner  # the watchlist refreshed every 15 minutes
+python -m tradeagent paper-scanner --broker alpaca-paper  # orders to your Alpaca PAPER account
 ```
+
+With `--broker alpaca-paper` the orders go to Alpaca's paper account: fake money, real order
+handling, whole shares, and the account's own cash and positions.
+- It is fixed to the paper endpoint and refuses live keys (`AK...`).
+- Every order still passes the risk layer and the kill switch.
+- It treats the paper account as its own: positions it did not open are closed at start, and a
+  safety close runs at the 15:45 step.
+- Results go to `runs/forward-<mode>-alpaca`.
 
 - Each day it scans at 09:25 with Alpaca's consolidated SIP data. The free plan delays that data
   by 15 minutes, the same delay the backtest assumes.
