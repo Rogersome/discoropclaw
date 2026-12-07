@@ -385,6 +385,49 @@ def cmd_scan(args) -> int:
     return 0
 
 
+def cmd_paper_scanner(args) -> int:
+    """Forward test of the scanner on live Alpaca data: paper only, no orders are sent anywhere."""
+    from .backtest import load_templates
+    from .config import ScannerConfig
+    from .data import AlpacaFeed
+    from .forward import ForwardSettings, ForwardTest
+    from .universe import AlpacaHistory
+
+    scfg = ScannerConfig.load(args.scanner)
+    acfg = AgentConfig.load(args.config)
+    templates = load_templates(args.setups)
+    run_dir = Path(args.run_dir or f"runs/forward-{args.mode}")
+    try:
+        history = AlpacaHistory(args.cache or "cache/alpaca", feed="sip", bar_minutes=scfg.bar_minutes)
+        n = len(AlpacaFeed("SPY", 900).candles())
+    except Exception as e:
+        print(f"Cannot use Alpaca: {e}", file=sys.stderr)
+        print(ALPACA_HINT, file=sys.stderr)
+        return 1
+    print(f"Alpaca OK ({n} SPY candles from the live IEX feed).")
+    if args.decider == "heuristic":
+        decider_factory = HeuristicDecider
+        print("Decider: offline heuristic (free; the same as in the backtest).")
+    else:
+        decider_factory = lambda: make_decider(args.decider, acfg)  # noqa: E731
+        print(f"Decider: {args.decider}. Each listed name asks it once per 15-minute candle: with 15 names "
+              f"that is about 400 calls a day, billed to your API account.")
+    ft = ForwardTest(history, scfg, acfg, templates, ForwardSettings(mode=args.mode, cash=args.cash), run_dir,
+                     AlpacaFeed, decider_factory)
+    rules = ("the 09:25 list's long names, long only, new entries before 12:00 (hypothesis H2)" if args.mode == "h2"
+             else "the watchlist refreshed every 15 minutes, both directions")
+    print(f"Forward test in {run_dir}: {rules}. Paper only: fills are simulated and no order is sent.\n"
+          f"Times are New York. It scans at 09:25 and decides at each 15-minute candle close; after the close it "
+          f"writes {run_dir / 'trades.csv'}. Ctrl+C to stop, the same command to continue. "
+          f"Create {run_dir / 'KILL'} to stop new entries.")
+    try:
+        ft.run(max_days=args.days)
+    except KeyboardInterrupt:
+        print("\nStopped. Closed trades are in the journals; a paper position open right now is not kept "
+              "across a restart. Run the same command to continue.")
+    return 0
+
+
 def cmd_inspect_backtest(args) -> int:
     from .inspect_backtest import inspect
 
@@ -594,6 +637,19 @@ def main(argv=None) -> int:
     bt.add_argument("--out", default="runs/backtest-scanner")
     bt.set_defaults(fn=cmd_backtest)
 
+    fw = sub.add_parser("paper-scanner", help="forward-test the scanner on live Alpaca data (paper only)")
+    fw.add_argument("--mode", choices=["h2", "scanner"], default="h2",
+                    help="h2: long names of the 09:25 list, entries before 12:00; scanner: the refreshed list")
+    fw.add_argument("--run-dir", default=None, help="default: runs/forward-<mode>")
+    fw.add_argument("--cash", type=float, default=100_000.0)
+    fw.add_argument("--decider", choices=["heuristic", "claude"], default="heuristic")
+    fw.add_argument("--scanner", default=str(ROOT / "config" / "scanner_us.json"))
+    fw.add_argument("--config", default=str(ROOT / "config" / "agent_us.json"))
+    fw.add_argument("--setups", default=str(ROOT / "config" / "setups_scanner.json"))
+    fw.add_argument("--cache", default=None, help="default: cache/alpaca")
+    fw.add_argument("--days", type=int, default=None, help="stop after this many trading days")
+    fw.set_defaults(fn=cmd_paper_scanner)
+
     ib = sub.add_parser("inspect-backtest", help="break a scanner backtest down (reads its files; no network)")
     ib.add_argument("run", help="the backtest's --out folder, e.g. runs/bt-db-60d")
     ib.set_defaults(fn=cmd_inspect_backtest)
@@ -617,7 +673,7 @@ def main(argv=None) -> int:
     rk.set_defaults(fn=cmd_reset_kill)
 
     args = p.parse_args(argv)
-    if args.fn in (cmd_paper, cmd_ui, cmd_backtest):  # runs until stopped, or times itself
+    if args.fn in (cmd_paper, cmd_ui, cmd_backtest, cmd_paper_scanner):  # runs until stopped, or times itself
         return args.fn(args)
     from .timing import fmt_duration
 

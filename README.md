@@ -135,6 +135,24 @@ Results of the 60-session Databento run, with its data limitations: [docs/scanne
 
 Costs and spreads (since the first results): fills pay half the latest quoted spread plus 0.01% slippage per side, a new entry needs a quote from the last 30 minutes with a spread under the scanner's limit, pre-market lists are not filtered on spread (`premarket_max_spread_pct` to change that), and relative volume is unknown when the usual volume in the window is under `rvol_min_baseline_volume` shares. `--flat-slippage` and `--no-entry-spread-check` restore the first version's cost model.
 
+**Forward test (live, paper only).** With Alpaca keys set, run this before the US open
+(09:25 New York is 22:25 Taiwan time in winter):
+
+```
+python -m tradeagent paper-scanner                 # H2: the 09:25 list's long names, entries before 12:00
+python -m tradeagent paper-scanner --mode scanner  # the watchlist refreshed every 15 minutes
+```
+
+- Each day it scans at 09:25 with Alpaca's consolidated SIP data. The free plan delays that data
+  by 15 minutes, the same delay the backtest assumes.
+- It decides at every 15-minute candle close on live IEX candles, with the backtest's rules and
+  the offline heuristic decider (`--decider claude` costs API credits).
+- After the close it writes `runs/forward-<mode>/trades.csv`, which
+  `python -m tradeagent inspect-backtest runs/forward-<mode>` breaks down.
+- Fills are simulated; no order is sent to any broker.
+- Leave it running across days. A restart continues with the same cash, but a position open at
+  that moment is dropped.
+
 The backtest compares the current selection (SPY + QQQ) with the scanner's watchlist using the
 same entry and exit logic (`config/setups_scanner.json` templates, the offline heuristic decider,
 the gate, risk limits, flat 15 minutes before the close) and 0.05% slippage per side (configurable).

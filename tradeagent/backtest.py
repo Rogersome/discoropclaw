@@ -864,7 +864,10 @@ def scan_at(provider: HistoryProvider, scfg: ScannerConfig, as_of: int, spread_c
                 for s in cand}
 
     first = run_scan(as_of, uni(), dataclasses.replace(scfg, spread_missing="pass"), open_positions)
-    top = [c["symbol"] for c in first.candidates[:spread_check_top]]
+    if first.phase == "premarket" and scfg.premarket_max_spread_pct is None:
+        top = []  # the pre-market list is not filtered on spread: nothing to check
+    else:
+        top = [c["symbol"] for c in first.candidates[:spread_check_top if first.phase == "premarket" else scfg.top_n]]
     got = (provider.quotes_before(top, first.cutoff) if hasattr(provider, "quotes_before")
            else {s: provider.quote_before(s, first.cutoff) for s in top})
     for s in top:

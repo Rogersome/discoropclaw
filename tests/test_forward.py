@@ -1,0 +1,189 @@
+"""The scanner forward test with a fake Alpaca, a fake scanner and a simulated clock (no network)."""
+import csv
+import json
+import math
+
+from tradeagent.backtest import load_templates
+from tradeagent.config import AgentConfig, ScannerConfig
+from tradeagent.forward import STEP_S, ForwardSettings, ForwardTest
+from tradeagent.scanner import Quote, ScanResult, ny_minute, ny_ts
+from tradeagent.state_engine import Candle
+from tradeagent.universe import Session
+
+from .test_backtest import ROOT
+
+DAY = "2026-12-08"  # a Tuesday
+SCFG = ScannerConfig()
+ACFG = AgentConfig.load(ROOT / "config" / "agent_us.json")
+TEMPLATES = load_templates(ROOT / "config" / "setups_scanner.json")
+HALF = {"AAA": 0.0004, "BBB": 0.0004, "WIDE": 0.004}  # WIDE quotes 0.8% wide: never entered
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = float(t)
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def price(sym, ts):
+    """A steady climb for the long names, a decline for BBB, with a small wiggle."""
+    k = (ts - ny_ts("2026-11-01", "09:30")) / STEP_S
+    drift = {"AAA": 0.0015, "WIDE": 0.0015, "BBB": -0.0015}.get(sym, 0.0)
+    return 20.0 * math.exp(drift * k) * (1 + 0.002 * math.sin(k))
+
+
+class FakeFeed:
+    def __init__(self, clock, sym, granularity_s):
+        self.clock, self.sym = clock, sym
+
+    def candles(self):
+        out = []
+        d = ny_ts("2026-11-10", "09:30")
+        while d < ny_ts(DAY, "16:00"):
+            if ny_minute(d) < 9 * 60 + 30 or ny_minute(d) >= 16 * 60:  # regular sessions only
+                d += STEP_S
+                continue
+            if d + STEP_S > self.clock():
+                break
+            o, c = price(self.sym, d), price(self.sym, d + STEP_S)
+            out.append(Candle(d, d + STEP_S, o, max(o, c) * 1.001, min(o, c) * 0.999, c, 50_000))
+            d += STEP_S
+        return out
+
+    def ticker(self):
+        return price(self.sym, self.clock())
+
+
+class FakeHistory:
+    def __init__(self):
+        self.quotes = 0
+
+    def sessions(self, start, end):
+        return [Session(start, "09:30", "16:00")] if start == end == DAY else []
+
+    def quote_before(self, sym, ts):
+        self.quotes += 1
+        px, h = price(sym, ts - 16 * 60), HALF.get(sym, 0.0004)
+        return Quote(ts - 16 * 60, px * (1 - h), px * (1 + h))  # the free plan's 15-minute delay
+
+
+def fake_scanner(calls):
+    def scan(history, scfg, as_of, top, open_positions, log=print):
+        calls.append(as_of)
+        wl = [{"symbol": s, "rank": i + 1, "score": 1.0, "bias": b, "features": {}, "kept_for_position": False}
+              for i, (s, b) in enumerate((("AAA", "long"), ("BBB", "short"), ("WIDE", "long")))]
+        return ScanResult(as_of, as_of - 900, DAY, "premarket" if ny_minute(as_of) < 570 else "intraday", "fp",
+                          wl, [], {}, {})
+    return scan
+
+
+def make(tmp_path, clock, mode="h2", calls=None):
+    calls = calls if calls is not None else []
+    return ForwardTest(FakeHistory(), SCFG, ACFG, TEMPLATES, ForwardSettings(mode=mode), tmp_path,
+                       lambda sym, g: FakeFeed(clock, sym, g), log=lambda *_: None, scanner=fake_scanner(calls))
+
+
+def test_a_trading_day_end_to_end(tmp_path):
+    clock = Clock(ny_ts(DAY, "08:00"))
+    calls = []
+    ft = make(tmp_path, clock, calls=calls)
+    ft.run(now=clock, sleep=clock.sleep, max_days=1)
+    assert calls == [ny_ts(DAY, "09:25")]  # H2: one scan a day
+    assert ft.finished_day == DAY and clock() >= ny_ts(DAY, "16:00")
+    rows = list(csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8")))
+    assert rows, "the steady climb should give the long setup something to trade"
+    for r in rows:
+        assert r["arm"] == "h2" and r["direction"] == "long" and r["symbol"] == "AAA"  # never BBB, never WIDE
+    assert all(int(r["entry_utc"][11:13]) * 60 + int(r["entry_utc"][14:16]) < 17 * 60 for r in rows)  # 12:00 NY = 17:00 UTC
+    rep = json.loads((tmp_path / "report.json").read_text())
+    assert rep["forward"] and rep["mode"] == "h2" and rep["arms"]["h2"]["trades"] == len(rows)
+    assert rep["entry_checks_today"]["entry_blocked_wide"] > 0  # WIDE was checked and refused
+    assert json.loads((tmp_path / "account.json").read_text())["cash"] == rep["equity"]
+    assert (tmp_path / "AAA" / "run_meta.json").exists()  # the dashboard sees each traded name
+    assert len((tmp_path / "scans.jsonl").read_text().splitlines()) == 1
+
+
+def test_scanner_mode_refreshes_before_each_step(tmp_path):
+    clock = Clock(ny_ts(DAY, "09:20"))
+    calls = []
+    ft = make(tmp_path, clock, mode="scanner", calls=calls)
+    ft.run(now=clock, sleep=clock.sleep, max_days=1)
+    assert calls[0] == ny_ts(DAY, "09:25") and len(calls) == 1 + 26  # 09:45 ... 16:00
+    rows = list(csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8")))
+    assert all(r["symbol"] != "WIDE" for r in rows)
+
+
+def test_restart_keeps_the_cash_and_the_trades(tmp_path):
+    clock = Clock(ny_ts(DAY, "08:00"))
+    ft = make(tmp_path, clock)
+    ft.run(now=clock, sleep=clock.sleep, max_days=1)
+    cash = json.loads((tmp_path / "account.json").read_text())["cash"]
+    n = len(list(csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8"))))
+    ft2 = make(tmp_path, Clock(ny_ts(DAY, "18:00")))
+    assert ft2.account.broker.cash == cash
+    ft2.day = DAY
+    ft2.end_day()  # the same trades again: not duplicated
+    assert len(list(csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8")))) == n
+
+
+def test_the_clock():
+    ft = ForwardTest.__new__(ForwardTest)
+    ft.fs, ft.day, ft.finished_day, ft.last_step = ForwardSettings(), None, None, None
+    assert ft.next_action(ny_ts(DAY, "08:00"), None)[0] == "wait"  # not a trading day
+    kind, wait = ft.next_action(ny_ts(DAY, "09:00"), "16:00")
+    assert kind == "wait" and abs(wait - 25 * 60 - 1) < 1e-6
+    assert ft.next_action(ny_ts(DAY, "09:25"), "16:00") == ("start", "16:00")
+    ft.day = DAY
+    kind, wait = ft.next_action(ny_ts(DAY, "09:30"), "16:00")
+    assert kind == "wait" and abs(wait - (15 * 60 + 20)) < 1e-6
+    assert ft.next_action(ny_ts(DAY, "09:45") + 20, "16:00") == ("step", ny_ts(DAY, "09:45"))
+    ft.last_step = ny_ts(DAY, "09:45")
+    assert ft.next_action(ny_ts(DAY, "09:50"), "16:00")[0] == "wait"
+    assert ft.next_action(ny_ts(DAY, "11:07"), "16:00") == ("step", ny_ts(DAY, "11:00"))  # catches up
+    ft.last_step = ny_ts(DAY, "16:00")
+    assert ft.next_action(ny_ts(DAY, "16:01"), "16:00") == ("end", None)
+    late = ForwardTest.__new__(ForwardTest)
+    late.fs, late.day, late.finished_day, late.last_step = ForwardSettings(), None, None, None
+    assert late.next_action(ny_ts(DAY, "17:00"), "16:00")[0] == "wait" and late.finished_day == DAY
+
+
+def test_alpaca_history_respects_the_free_plans_delay_and_types_etfs(tmp_path, monkeypatch):
+    import calendar
+    import time
+
+    from tradeagent.symbol_directory import parse_directory
+    from tradeagent.universe import AlpacaHistory
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
+    d = parse_directory("ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+                        "SPY|SPDR S&P 500 ETF Trust|P|SPY|Y|100|N|SPY\n"
+                        "AAA|Triple A Corp. Common Stock|N|AAA|N|100|N|AAA\n")
+    h = AlpacaHistory(tmp_path, symbol_directory=d, log=lambda *_: None)
+    asked = []
+
+    def fake_get(url, params):
+        asked.append(params)
+        if url.endswith("/v2/assets"):
+            return [{"symbol": s, "name": s, "exchange": "NYSE", "status": params["status"], "tradable": True,
+                     "class": "us_equity"} for s in (("SPY", "AAA") if params["status"] == "active" else ())]
+        return {"quotes": {}, "bars": {}}
+
+    h._get = fake_get
+    assets = {a.symbol: a for a in h.assets()}
+    assert assets["SPY"].fund is True and assets["AAA"].fund is False
+    assert assets["SPY"].name == "SPDR S&P 500 ETF Trust"
+    now = time.time()
+    h.quote_before("AAA", int(now))
+    end = asked[-1]["end"]
+    assert calendar.timegm(time.strptime(end, "%Y-%m-%dT%H:%M:%SZ")) <= now - 15 * 60
+    today = time.strftime("%Y-%m-%d", time.gmtime(now - 5 * 3600))
+    h.day_data(["AAA"], today)
+    if any("timeframe" in p for p in asked):
+        p = [p for p in asked if "timeframe" in p][-1]
+        assert calendar.timegm(time.strptime(p["end"], "%Y-%m-%dT%H:%M:%SZ")) <= now - 15 * 60

@@ -14,6 +14,8 @@ many inactive names had data.
 """
 from __future__ import annotations
 
+import dataclasses
+
 import gzip
 import hashlib
 import json
@@ -152,7 +154,8 @@ class AlpacaHistory:
     """HistoryProvider backed by Alpaca. Needs APCA_API_KEY_ID / APCA_API_SECRET_KEY."""
 
     def __init__(self, cache_dir: str | Path = "cache/alpaca", feed: str = "sip", bar_minutes: int = 5,
-                 timeout_s: float = 30.0, per_minute: int = 180, chunk: int = 100, log: Callable[[str], None] = print):
+                 timeout_s: float = 30.0, per_minute: int = 180, chunk: int = 100, log: Callable[[str], None] = print,
+                 sip_delay_min: int = 15, symbol_directory: Optional[dict] = None):
         import requests
 
         key, secret = os.environ.get("APCA_API_KEY_ID"), os.environ.get("APCA_API_SECRET_KEY")
@@ -167,6 +170,24 @@ class AlpacaHistory:
         self.calls = 0
         self.log = log
         self._sessions: Dict[str, Session] = {}
+        # The free plan refuses SIP data from the last 15 minutes: requests end before that.
+        self.sip_delay_min = sip_delay_min if feed == "sip" else 0
+        self._directory = symbol_directory
+        self.notes: List[str] = []
+
+    def _latest_allowed(self) -> float:
+        return time.time() - (self.sip_delay_min * 60 + 60) if self.sip_delay_min else float("inf")
+
+    def directory(self) -> dict:
+        """Nasdaq symbol directory: Alpaca has no ETF flag, so ETFs are typed from it (as with Databento)."""
+        if self._directory is None:
+            from .symbol_directory import load_directory
+
+            self._directory, notes = load_directory(self.cache / "symdir")
+            for n in notes:
+                self.notes.append("Nasdaq symbol directory: " + n)
+                self.log("  Nasdaq symbol directory: " + n)
+        return self._directory
 
     # -- plumbing
     def _get(self, url: str, params: dict):
@@ -252,7 +273,14 @@ class AlpacaHistory:
                                 lambda st=status: self._get(f"{TRADING}/v2/assets",
                                                             {"status": st, "asset_class": "us_equity"}))
             out += parse_assets(rows)
-        return out
+        from .symbol_directory import lookup
+
+        directory = self.directory()
+        typed = []
+        for a in out:
+            listing = lookup(directory, a.symbol)
+            typed.append(dataclasses.replace(a, name=listing.name or a.name, fund=listing.etf) if listing else a)
+        return typed
 
     def daily_bars(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[DailyBar]]:
         out: Dict[str, List[DailyBar]] = {}
@@ -271,7 +299,9 @@ class AlpacaHistory:
         """All of `date`'s intraday bars for `symbols`, summarised and cached per (date, chunk)."""
         session = self._sessions.get(date) or Session(date)
         out: Dict[str, DayData] = {}
-        start, end = ny_ts(date, "04:00"), ny_ts(date, "20:00")
+        start, end = ny_ts(date, "04:00"), min(ny_ts(date, "20:00"), int(self._latest_allowed()))
+        if end <= start:  # nothing this plan may read yet
+            return {sym: to_day_data([], date, self.bar_minutes, session) for sym in symbols}
         iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
         for chunk in self._chunks(symbols):
             params = {"symbols": ",".join(chunk), "timeframe": f"{self.bar_minutes}Min", "start": iso(start),
@@ -288,8 +318,9 @@ class AlpacaHistory:
         return out
 
     def quote_before(self, symbol: str, ts: int) -> Optional[Quote]:
-        params = {"symbols": symbol, "end": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts - 1)),
-                  "start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts - 3 * 3600)),
+        end = min(ts - 1, int(self._latest_allowed()))
+        params = {"symbols": symbol, "end": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end)),
+                  "start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end - 3 * 3600)),
                   "limit": 1, "sort": "desc", "feed": self.feed}
         raw = self._cached("quotes", params, lambda: self._get(f"{DATA}/v2/stocks/quotes", params),
                            keep=self._final(ts))
