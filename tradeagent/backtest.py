@@ -479,6 +479,10 @@ def _selection_summary(diag: List[dict]) -> dict:
             v = [r["rvol"] for r in rows if r["rvol"] is not None]
             out[arm]["avg_abs_gap_pct_at_0925"] = sum(g) / len(g) if g else None
             out[arm]["avg_rvol_at_0925"] = sum(v) / len(v) if v else None
+            # a few names with almost no usual pre-market volume give ratios in the thousands: the
+            # median says more about a typical pick
+            out[arm]["median_rvol_at_0925"] = sorted(v)[len(v) // 2] if v else None
+            out[arm]["median_abs_gap_pct_at_0925"] = sorted(g)[len(g) // 2] if g else None
     return out
 
 
@@ -543,8 +547,10 @@ def report_markdown(r: dict) -> str:
         "## Is the scanner finding names in play?", "",
         f"- Average regular-session range: current {_fmt(r['selection']['current']['avg_intraday_range_pct'], 2, '%')}, "
         f"scanner {_fmt(r['selection']['scanner']['avg_intraday_range_pct'], 2, '%')}.",
-        f"- Scanner picks at 09:25: average |gap| {_fmt(r['selection']['scanner'].get('avg_abs_gap_pct_at_0925'), 2, '%')}, "
-        f"average time-of-day relative volume {_fmt(r['selection']['scanner'].get('avg_rvol_at_0925'), 2)}.", "",
+        f"- Scanner picks at 09:25: median |gap| {_fmt(r['selection']['scanner'].get('median_abs_gap_pct_at_0925'), 2, '%')}, "
+        f"median time-of-day relative volume {_fmt(r['selection']['scanner'].get('median_rvol_at_0925'), 2)} "
+        f"(averages {_fmt(r['selection']['scanner'].get('avg_abs_gap_pct_at_0925'), 2, '%')} and "
+        f"{_fmt(r['selection']['scanner'].get('avg_rvol_at_0925'), 2)}).", "",
         "## Data notes", "",
         (f"- Survivorship: point-in-time universe from {r['data']['source']}: every symbol that traded in the "
          f"window, including {r['data']['assets_inactive']} that stopped trading before it ended; "

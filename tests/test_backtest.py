@@ -109,3 +109,13 @@ def test_speedups_change_nothing(tmp_path):
     uni2 = dict(uni)
     uni2[top] = dataclasses.replace(uni[top], quotes=(Quote(t - 16 * 60, 9.99, 10.01),))
     assert run_scan(t, uni2, cfg_fail, (), "intraday", memo=memo) == run_scan(t, uni2, cfg_fail, (), "intraday")
+
+
+def test_inspect_backtest_breaks_the_run_down(tmp_path):
+    from tradeagent.inspect_backtest import inspect
+
+    _run(tmp_path, SyntheticHistory())
+    text = inspect(tmp_path)
+    assert "## Watchlists" in text and "09:25 pre-market list" in text and "Intraday refreshes" in text
+    assert "### scanner" in text and "by direction:" in text and "with 0.15% slippage per side" in text
+    assert "## Pre-market picks (09:25 list)" in text and "Relative volume: median" in text

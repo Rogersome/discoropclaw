@@ -385,6 +385,17 @@ def cmd_scan(args) -> int:
     return 0
 
 
+def cmd_inspect_backtest(args) -> int:
+    from .inspect_backtest import inspect
+
+    run = Path(args.run)
+    text = inspect(run)
+    (run / "breakdown.md").write_text(text, encoding="utf-8")
+    print(text)
+    print(f"\n(saved to {run / 'breakdown.md'})")
+    return 0
+
+
 def cmd_backtest(args) -> int:
     from .backtest import BacktestSettings, load_templates, run_backtest
     from .config import ScannerConfig
@@ -574,6 +585,10 @@ def main(argv=None) -> int:
     bt.add_argument("--cache", default=None, help="default: cache/<source>")
     bt.add_argument("--out", default="runs/backtest-scanner")
     bt.set_defaults(fn=cmd_backtest)
+
+    ib = sub.add_parser("inspect-backtest", help="break a scanner backtest down (reads its files; no network)")
+    ib.add_argument("run", help="the backtest's --out folder, e.g. runs/bt-db-60d")
+    ib.set_defaults(fn=cmd_inspect_backtest)
 
     rv = sub.add_parser("review")
     rv.add_argument("--run-dir", required=True)
