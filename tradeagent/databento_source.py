@@ -53,10 +53,14 @@ class _KeepAlive:
     A reused connection can be closed by the server while idle (the backtest is busy simulating),
     so a connection idle for more than IDLE_S is replaced, and a request that fails before any
     response arrives (requests' ConnectionError: dropped connection, network blip) is sent again
-    on a fresh one. Nothing was served for such a request, so nothing is billed twice."""
+    on a fresh one. Nothing was served for such a request, so nothing is billed twice. The same goes
+    for answers that carry no data and mean "try later" (429, 502, 503, 504): sent again after a
+    growing wait, up to RETRIES times."""
 
     IDLE_S = 15.0
     RETRIES = 3
+    # Answers that mean "not now" and deliver no data (so nothing is billed): sent again after a wait.
+    RETRY_STATUS = (429, 502, 503, 504)
 
     def __init__(self, requests_module, sleep: Callable[[float], None] = time.sleep):
         self._requests = requests_module
@@ -85,6 +89,15 @@ class _KeepAlive:
                 self._sleep(min(2.0 ** attempt, 8.0))
                 continue
             self._local.last = time.monotonic()
+            if response.status_code in self.RETRY_STATUS and attempt < self.RETRIES:
+                wait = min(5.0 * 2 ** attempt, 60.0)  # a gateway timeout or overload: give it time
+                try:
+                    wait = max(wait, min(float(response.headers.get("Retry-After", 0)), 120.0))
+                except ValueError:
+                    pass
+                response.close()
+                self._sleep(wait)
+                continue
             return response
 
     def get(self, *args, **kwargs):

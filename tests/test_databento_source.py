@@ -410,3 +410,45 @@ def test_built_day_data_is_cached_and_identical(tmp_path):
     p2.sessions("2026-11-30", "2026-12-04")
     assert p2.day_data(["AAA"], "2026-12-04") == first
     assert not any(x["schema"] == "ohlcv-1m" for x in c.calls)
+
+
+def test_keep_alive_waits_and_resends_after_a_gateway_timeout():
+    import http.server
+    import threading
+
+    import requests
+
+    from tradeagent.databento_source import _KeepAlive
+
+    answers = [504, 503, 200]
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            code = answers.pop(0)
+            body = b"0.25" if code == 200 else b'{"detail": "The remote gateway timed out."}'
+            self.send_response(code)
+            if code == 503:
+                self.send_header("Retry-After", "7")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    waits = []
+    ka = _KeepAlive(requests, sleep=waits.append)
+    try:
+        with ka.post(f"http://127.0.0.1:{srv.server_address[1]}/cost", data={"a": 1}, timeout=5) as r:
+            assert r.status_code == 200 and r.text == "0.25"
+        assert waits == [5.0, 10.0] and not answers  # backoff; Retry-After 7 < 10 s
+        answers[:] = [504] * 5
+        with ka.post(f"http://127.0.0.1:{srv.server_address[1]}/cost", data={"a": 1}, timeout=5) as r:
+            assert r.status_code == 504  # gave up after RETRIES: the SDK raises its usual error
+    finally:
+        srv.shutdown()
