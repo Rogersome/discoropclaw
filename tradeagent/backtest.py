@@ -616,7 +616,8 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
                 {s: index[s].before(D, 60) for s in syms if s in index}, splits,
                 {s: [(d, profiles[s][d]) for d in orb_dates if d in profiles.get(s, {})] for s in syms},
                 cfg_pass.bar_minutes, lambda sym, ts: dq.latest(sym, ts, max_age), bs.slippage_pct / 100,
-                bs.fee_bps / 1e4, load_quotes=dq.load)
+                bs.fee_bps / 1e4, load_quotes=dq.load,
+                quotes_many=lambda syms, ts: dq.latest_many(syms, ts, max_age))
             notional = orb.SPEC.position_frac * orb_state["equity"]
             orb_state["equity"] += sum(notional * r["net"] for r in rows)
             orb_state["trades"].extend(rows)

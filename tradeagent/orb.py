@@ -130,6 +130,7 @@ def day_trades(date: str, close_hhmm: str, candidates: Sequence[str], bars_by_sy
                history_profiles: Dict[str, Sequence[Tuple[str, tuple]]], bar_minutes: int,
                quote_fn: Callable[[str, int], Optional[Quote]], slip: float, fee: float,
                load_quotes: Callable[[Sequence[str]], None] = lambda s: None,
+               quotes_many: Optional[Callable[[Sequence[str], int], Dict[str, Optional[Quote]]]] = None,
                spec: ORBSpec = SPEC) -> Tuple[List[str], List[dict]]:
     """The day's selection and its trades, in the backtest's trade-row format."""
     ranked = []
@@ -146,11 +147,17 @@ def day_trades(date: str, close_hhmm: str, candidates: Sequence[str], bars_by_sy
     ranked.sort()
     chosen = ranked[:spec.top_n]
     load_quotes([sym for _, sym, _, _ in chosen])
+    sims = [(sym, simulate(bars_by_sym[sym], date, close_hhmm, first, atr_d, spec)) for _, sym, first, atr_d in chosen]
+    sims = [(sym, t) for sym, t in sims if t is not None]
+    if quotes_many is not None:  # one lookup per moment: many exits share the close
+        need: Dict[int, List[str]] = {}
+        for sym, t in sims:
+            need.setdefault(t["entry_ts"], []).append(sym)
+            need.setdefault(t["exit_ts"] - 300, []).append(sym)
+        got = {ts: quotes_many(sorted(set(syms)), ts) for ts, syms in need.items()}
+        quote_fn = lambda sym, ts: got.get(ts, {}).get(sym)  # noqa: E731
     rows = []
-    for _, sym, first, atr_d in chosen:
-        t = simulate(bars_by_sym[sym], date, close_hhmm, first, atr_d, spec)
-        if t is None:
-            continue
+    for sym, t in sims:
         hs_in, sp_in = half_spread(quote_fn(sym, t["entry_ts"]), spec)
         hs_out, sp_out = half_spread(quote_fn(sym, t["exit_ts"] - 300), spec)
         ret = t["side"] * (t["exit_px"] / t["entry_px"] - 1) - hs_in - hs_out - 2 * slip

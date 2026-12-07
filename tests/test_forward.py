@@ -236,31 +236,38 @@ def test_no_trade_reasons_are_counted_in_plain_words(tmp_path):
 
 
 def test_alpaca_quotes_for_many_symbols_in_one_request(tmp_path, monkeypatch):
+    """At most one request per window (2 s, 1 min, 30 min), each only for the symbols still
+    without a quote; a page break inside a request is followed."""
+    import calendar
+
     from tradeagent.universe import AlpacaHistory
 
     monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
     monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
     h = AlpacaHistory(tmp_path, symbol_directory={}, log=lambda *_: None)
     asked = []
+    last = {"AAA": 1, "BBB": 1, "CCC": 40, "DDD": 900, "EEE": 7200}  # seconds since each symbol last quoted
 
     def fake_get(url, params):
         asked.append(dict(params))
-        if "page_token" not in params and "," in params["symbols"]:  # page 1 of the batch
-            return {"quotes": {"AAA": [{"t": "2026-03-02T15:00:09Z", "bx": "Q", "bp": 10.00, "ax": "Q", "ap": 10.02}]},
-                    "next_page_token": "p2"}
+        end = calendar.timegm(time.strptime(params["end"], "%Y-%m-%dT%H:%M:%SZ"))
+        start = calendar.timegm(time.strptime(params["start"], "%Y-%m-%dT%H:%M:%SZ"))
+        syms = params["symbols"].split(",")
+        rows = {s: [{"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end - last[s])), "bx": "Q", "bp": 10.0,
+                     "ax": "Q", "ap": 10.02}] for s in syms if end - last[s] >= start}
+        if "AAA" in rows and "BBB" in rows and "page_token" not in params:  # AAA on page 1, BBB on page 2
+            return {"quotes": {"AAA": rows["AAA"]}, "next_page_token": "p2"}
         if params.get("page_token") == "p2":
-            return {"quotes": {"BBB": [{"t": "2026-03-02T15:00:08Z", "bx": "N", "bp": 20.00, "ax": "P", "ap": 20.01}]}}
-        return {"quotes": {params["symbols"]: [{"t": "2026-03-02T14:50:00Z", "bx": "Z", "bp": 5.0, "ax": "Z", "ap": 5.1}]}}
+            return {"quotes": {"BBB": rows["BBB"]}}
+        return {"quotes": rows}
 
+    import time
     h._get = fake_get
-    ts = int(ny_ts("2026-03-02", "10:00")) + 10
-    q = h.quotes_before(["BBB", "AAA", "CCC"], ts)
-    assert (q["AAA"].bid, q["BBB"].ask) == (10.00, 20.01)
-    assert q["CCC"].bid == 5.0  # nothing in the short window: asked alone over 30 minutes
-    batch = [p for p in asked if "," in p["symbols"]]
-    assert len(batch) == 2 and batch[0]["symbols"] == "AAA,BBB,CCC" and batch[0]["sort"] == "desc"
-    singles = [p for p in asked if p["symbols"] == "CCC"]
-    assert len(singles) == 1
+    q = h.quotes_before(["DDD", "BBB", "AAA", "CCC", "EEE"], int(ny_ts("2026-03-02", "10:00")))
+    assert all(q[s].bid == 10.0 for s in ("AAA", "BBB", "CCC", "DDD")) and q["EEE"] is None
+    windows = [(p["symbols"], p.get("page_token")) for p in asked]
+    assert windows == [("AAA,BBB,CCC,DDD,EEE", None), ("AAA,BBB,CCC,DDD,EEE", "p2"),  # 2 s, two pages
+                       ("CCC,DDD,EEE", None), ("DDD,EEE", None)]  # 1 min, then 30 min
 
 
 def test_alpaca_skips_non_ticker_assets_and_isolates_refused_symbols(tmp_path, monkeypatch):

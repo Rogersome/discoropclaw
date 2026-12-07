@@ -400,27 +400,30 @@ class AlpacaHistory:
                 out[sym] = to_day_data(bars, date, self.bar_minutes, session)
         return out
 
-    def quotes_before(self, symbols: Sequence[str], ts: int, window_s: int = 2) -> Dict[str, Optional[Quote]]:
-        """Best bid and ask just before `ts` for several symbols in one request: the last `window_s`
-        seconds of consolidated quotes (each exchange's latest). Liquid names update hundreds of
-        times a second, so a longer window only downloads more of the same (SPY alone fills pages).
-        A symbol with no quote in that window is asked on its own over the last 30 minutes."""
-        symbols = sorted(set(symbols))
-        if not symbols:
-            return {}
+    QUOTE_WINDOWS_S = (2, 60, 30 * 60)
+
+    def quotes_before(self, symbols: Sequence[str], ts: int) -> Dict[str, Optional[Quote]]:
+        """Best bid and ask just before `ts` for several symbols, in at most one request per window:
+        first the last 2 seconds of consolidated quotes (liquid names update hundreds of times a
+        second, so a longer first window only downloads more of the same), then the last minute for
+        the symbols that had none, then the last 30 minutes for the rest."""
+        missing = sorted(set(symbols))
+        out: Dict[str, Optional[Quote]] = {s: None for s in missing}
         end = min(ts - 1, int(self._latest_allowed()))
         iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
-        out: Dict[str, Optional[Quote]] = {}
-        for chunk in self._chunks(symbols, 50):
-            params = {"symbols": ",".join(chunk), "start": iso(end - window_s), "end": iso(end),
-                      "limit": 10000, "sort": "desc", "feed": self.feed}
-            raw = self._cached("quotes_batch", params,
-                               lambda p=params: {"quotes": self._paged_symbols(f"{DATA}/v2/stocks/quotes", p, "quotes")},
-                               keep=self._final(ts))
-            for sym in chunk:
-                out[sym] = parse_best_quote(raw, sym) if self.feed == "sip" else parse_latest_quote(raw, sym)
-        for sym in [s for s in symbols if out.get(s) is None]:
-            out[sym] = self.quote_before(sym, ts)
+        for window in self.QUOTE_WINDOWS_S:
+            if not missing:
+                break
+            for chunk in self._chunks(missing, 50):
+                params = {"symbols": ",".join(chunk), "start": iso(end - window), "end": iso(end),
+                          "limit": 10000, "sort": "desc", "feed": self.feed}
+                raw = self._cached("quotes_batch", params,
+                                   lambda p=params: {"quotes": self._paged_symbols(f"{DATA}/v2/stocks/quotes", p,
+                                                                                   "quotes")},
+                                   keep=self._final(ts))
+                for sym in chunk:
+                    out[sym] = parse_best_quote(raw, sym) if self.feed == "sip" else parse_latest_quote(raw, sym)
+            missing = [s for s in missing if out[s] is None]
         return out
 
     def quote_before(self, symbol: str, ts: int) -> Optional[Quote]:
