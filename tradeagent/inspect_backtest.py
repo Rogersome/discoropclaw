@@ -183,7 +183,7 @@ def inspect(run: Path) -> str:
     trades = load_trades(run / "trades.csv")
     spread_note = " plus half the quoted spread on each side" if st.get("spread_costs") else ""
     out += ["## Trades", f"(costs per round trip in this run: fee and slippage {cost_rt:.3f}%{spread_note})", ""]
-    for arm in [a for a in ("current", "scanner", "h2") if a == "current" or any(r["arm"] == a for r in trades)]:
+    for arm in [a for a in ("current", "scanner", "h2", "orb") if a == "current" or any(r["arm"] == a for r in trades)]:
         rows = [r for r in trades if r["arm"] == arm]
         out.append(f"### {arm}")
         out.append(f"- all: {_stats(rows, cost_rt)}")

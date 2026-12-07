@@ -285,3 +285,40 @@ had been looked at, so it is only a hypothesis.
 - **Caveat even if it holds:** +0.07% per trade at about one trade a day is a thin edge. It turns
   negative with about 0.05% more slippage per side, and is worth about 2–3% a year at the
   current sizing.
+
+## H4: opening-range breakout on stocks in play (written 2026-12-07, before any run)
+
+Step 3 replaces the generic setups with a strategy built for in-play stocks.
+
+**Source.** The design follows Zarattini, Barbon & Aziz, "A Profitable Day Trading Strategy for
+the U.S. Equity Market" (2024), as recalled. It was not tuned on this project's data, so every
+period here is a fresh test. Code: `tradeagent/orb.py`, the backtest's "orb" arm.
+
+**Rules (fixed):**
+- **Universe:** the backtest's daily candidates (price $2–200, $20M+ daily dollar volume, ATR
+  1.5–12%), keeping those with a previous close above $5, 14-day average volume above 1,000,000
+  shares and a 14-day ATR above $0.50.
+- **In play:** first-5-minute relative volume of at least 1.0. That is 09:30–09:35 volume over
+  its average in the previous 14 sessions, with at least 10 of them. The top 20 by that ratio.
+- **Direction:** an up first candle trades long, a down one short, a flat one not at all.
+- **Entry:** a stop order at the opening range's high (long) or low (short), from 09:35. A bar
+  that opens beyond the level fills at its open.
+- **Stop:** 10% of the 14-day ATR from the entry. A bar opening beyond the stop fills at its open.
+  Entry and stop in the same 5-minute bar count as stopped.
+- **Exit:** the stop, or the close of the last regular-session bar.
+- **Costs:** half the quoted spread at entry and exit, plus 0.01% slippage and 0.5 bp fee per
+  side. 0.25% a side when there is no quote. There is no spread filter, as published.
+- **Size:** 20% of start-of-day equity per trade.
+
+**Decision rule.** The primary test is the one-year Alpaca run (2025-06-16 to 2026-06-12).
+- H4 **holds** if the average net return per trade there has t ≥ 1.65 with at least 30 trades,
+  and the average over the two Databento periods (2026-06-16 to 09-10 and 09-11 to 12-04) is
+  above zero.
+- Anything else is "not shown".
+- H3 (SPY + QQQ) is judged on the Alpaca year only. The other periods are where it was noticed.
+
+**Differences from the paper, decided now:**
+- The universe is limited to names the backtest has intraday data for.
+- Fills happen at the breakout level plus costs, with no queue or impact model.
+- Selection at 09:35 assumes real-time data. Live, that needs real-time consolidated volume; the
+  free Alpaca plan gives only IEX volume in real time.
