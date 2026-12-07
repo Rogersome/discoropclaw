@@ -571,6 +571,10 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
             return book, block
 
         with sw.part("trading"):
+            # one quote request for every name this step may need (sources without a day's quote
+            # series answer each lookup separately otherwise)
+            dq.latest_many(sorted(set(watch) | set(h2_names) | {s for s in bs.baseline if s in dd}
+                                  | {s for arm in ARMS for s, a in agents[arm].items() if a.bracket is not None}), t)
             # scanner arm: names on the latest watchlist, plus any open position
             for sym in sorted(set(watch) | {s for s, a in agents["scanner"].items() if a.bracket is not None}):
                 book, block = market("scanner", sym, None if sym in watch else "not on the watchlist")

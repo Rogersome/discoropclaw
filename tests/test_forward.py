@@ -232,3 +232,31 @@ def test_no_trade_reasons_are_counted_in_plain_words(tmp_path):
     assert any(x.startswith("  next decisions after the") for x in lines)
     rep = json.loads((tmp_path / "report.json").read_text())
     assert rep["why_not_today"]["spread over the limit"] > 0
+
+
+def test_alpaca_quotes_for_many_symbols_in_one_request(tmp_path, monkeypatch):
+    from tradeagent.universe import AlpacaHistory
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
+    h = AlpacaHistory(tmp_path, symbol_directory={}, log=lambda *_: None)
+    asked = []
+
+    def fake_get(url, params):
+        asked.append(dict(params))
+        if "page_token" not in params and "," in params["symbols"]:  # page 1 of the batch
+            return {"quotes": {"AAA": [{"t": "2026-03-02T15:00:09Z", "bx": "Q", "bp": 10.00, "ax": "Q", "ap": 10.02}]},
+                    "next_page_token": "p2"}
+        if params.get("page_token") == "p2":
+            return {"quotes": {"BBB": [{"t": "2026-03-02T15:00:08Z", "bx": "N", "bp": 20.00, "ax": "P", "ap": 20.01}]}}
+        return {"quotes": {params["symbols"]: [{"t": "2026-03-02T14:50:00Z", "bx": "Z", "bp": 5.0, "ax": "Z", "ap": 5.1}]}}
+
+    h._get = fake_get
+    ts = int(ny_ts("2026-03-02", "10:00")) + 10
+    q = h.quotes_before(["BBB", "AAA", "CCC"], ts)
+    assert (q["AAA"].bid, q["BBB"].ask) == (10.00, 20.01)
+    assert q["CCC"].bid == 5.0  # nothing in the short window: asked alone over 30 minutes
+    batch = [p for p in asked if "," in p["symbols"]]
+    assert len(batch) == 2 and batch[0]["symbols"] == "AAA,BBB,CCC" and batch[0]["sort"] == "desc"
+    singles = [p for p in asked if p["symbols"] == "CCC"]
+    assert len(singles) == 1

@@ -178,7 +178,10 @@ def to_day_data(bars: Sequence[Candle], date: str, bar_minutes: int, session: Se
 
 # ------------------------------------------------------------------ Alpaca client with cache
 class AlpacaHistory:
-    """HistoryProvider backed by Alpaca. Needs APCA_API_KEY_ID / APCA_API_SECRET_KEY."""
+    """HistoryProvider backed by Alpaca. Needs APCA_API_KEY_ID / APCA_API_SECRET_KEY.
+    Requests go one at a time under a lock (the rate limit is shared), so two threads may use it."""
+
+    thread_safe = True
 
     def __init__(self, cache_dir: str | Path = "cache/alpaca", feed: str = "sip", bar_minutes: int = 5,
                  timeout_s: float = 30.0, per_minute: int = 180, chunk: int = 100, log: Callable[[str], None] = print,
@@ -197,6 +200,9 @@ class AlpacaHistory:
         self.calls = 0
         self.log = log
         self._sessions: Dict[str, Session] = {}
+        import threading
+
+        self._lock = threading.Lock()
         # The free plan refuses SIP data from the last 15 minutes: requests end before that.
         self.sip_delay_min = sip_delay_min if feed == "sip" else 0
         self._directory = symbol_directory
@@ -218,6 +224,10 @@ class AlpacaHistory:
 
     # -- plumbing
     def _get(self, url: str, params: dict):
+        with self._lock:
+            return self._get_locked(url, params)
+
+    def _get_locked(self, url: str, params: dict):
         for attempt in range(6):
             wait = self._last + self.min_gap - time.time()
             if wait > 0:
@@ -345,6 +355,28 @@ class AlpacaHistory:
                 rows = raw.get(sym) or []
                 bars = [Candle(int(r[0]), int(r[0]) + self.bar_minutes * 60, r[1], r[2], r[3], r[4], r[5]) for r in rows]
                 out[sym] = to_day_data(bars, date, self.bar_minutes, session)
+        return out
+
+    def quotes_before(self, symbols: Sequence[str], ts: int, window_s: int = 20) -> Dict[str, Optional[Quote]]:
+        """Best bid and ask just before `ts` for several symbols in one request: the last `window_s`
+        seconds of consolidated quotes (each exchange's latest within a minute of the newest). A
+        symbol with no quote in that window is asked on its own over the last 30 minutes."""
+        symbols = sorted(set(symbols))
+        if not symbols:
+            return {}
+        end = min(ts - 1, int(self._latest_allowed()))
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
+        out: Dict[str, Optional[Quote]] = {}
+        for chunk in self._chunks(symbols, 50):
+            params = {"symbols": ",".join(chunk), "start": iso(end - window_s), "end": iso(end),
+                      "limit": 10000, "sort": "desc", "feed": self.feed}
+            raw = self._cached("quotes_batch", params,
+                               lambda p=params: {"quotes": self._paged(f"{DATA}/v2/stocks/quotes", p, "quotes")},
+                               keep=self._final(ts))
+            for sym in chunk:
+                out[sym] = parse_best_quote(raw, sym) if self.feed == "sip" else parse_latest_quote(raw, sym)
+        for sym in [s for s in symbols if out.get(s) is None]:
+            out[sym] = self.quote_before(sym, ts)
         return out
 
     def quote_before(self, symbol: str, ts: int) -> Optional[Quote]:
