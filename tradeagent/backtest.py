@@ -321,6 +321,7 @@ def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, temp
     load = (lambda d: _Background(provider.day_data, sorted(need[d]), d)) if prefetch else None
     pending = load(day_list[0]) if prefetch and day_list else None
     eta: Optional[Eta] = None  # paced on test days only: history days just load data
+    last_calls: Optional[int] = None
     for k, d in enumerate(day_list):
         with sw.part("waiting for bar data"):
             if prefetch:
@@ -335,9 +336,14 @@ def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, temp
             eta = eta or Eta(len(test_dates))
             spent = getattr(provider, "estimated_cost", None)
             left = eta.left()
+            calls = getattr(provider, "calls", None)
+            requests_note = ""
+            if calls is not None:  # requests since the previous day's line (rate-limited sources)
+                requests_note = f", {calls - last_calls} requests" if last_calls is not None else ""
+                last_calls = calls
             log(f"  {d}: {len(cand[d])} candidates" + (f" (${spent:.2f} spent so far)" if spent is not None else "")
                 + f" | day {test_dates.index(d) + 1}/{len(test_dates)}, {fmt_duration(sw.elapsed())} elapsed"
-                + (f", about {fmt_duration(left)} left" if left else ""))
+                + (f", about {fmt_duration(left)} left" if left else "") + requests_note)
             _simulate_day(d, sess[d], dates, dd, cand[d], amap, index, splits, profiles, c15, news_all, provider,
                           cfg_pass, cfg_fail, acfg, templates, bs, accounts, agents, equity_by_day, names_per_day,
                           diagnostics, stats, scans_path, version, spread_log, sw, orb_state)

@@ -295,3 +295,29 @@ def test_alpaca_skips_non_ticker_assets_and_isolates_refused_symbols(tmp_path, m
     assert sorted(a.symbol for a in h.assets()) == ["AAA", "BBB", "BRK.B"]
     out = h.daily_bars(["AAA", "BBB", "CCC", "ZZBAD"], "2026-03-01", "2026-03-03")
     assert sorted(out) == ["AAA", "BBB", "CCC"] and any("ZZBAD" in n for n in h.notes)
+
+
+def test_a_refused_symbol_is_not_asked_again(tmp_path, monkeypatch):
+    import requests
+
+    from tradeagent.universe import AlpacaHistory
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
+    h = AlpacaHistory(tmp_path, symbol_directory={}, log=lambda *_: None)
+    asked = []
+
+    def fake_get(url, params):
+        syms = params["symbols"].split(",")
+        asked.append(syms)
+        if "GONE" in syms:
+            raise requests.HTTPError("400", response=NS(status_code=400))
+        return {"quotes": {s: [{"t": "2026-03-02T15:00:00Z", "bx": "Q", "bp": 1.0, "ax": "Q", "ap": 1.01}]
+                           for s in syms}}
+
+    h._get = fake_get
+    ts = int(ny_ts("2026-03-02", "10:00")) + 2
+    h.quotes_before(["AAA", "BBB", "GONE"], ts)
+    first = len(asked)
+    q = h.quotes_before(["AAA", "BBB", "GONE"], ts + 900)
+    assert len(asked) - first == 1 and "GONE" not in asked[-1] and q["AAA"] is not None and q["GONE"] is None

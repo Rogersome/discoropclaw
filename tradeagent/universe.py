@@ -301,13 +301,18 @@ class AlpacaHistory:
         symbols it refuses on their own."""
         import requests
 
+        refused = self.__dict__.setdefault("_refused", set())
+        syms = [x for x in params["symbols"].split(",") if x not in refused]  # once refused, never asked again
+        if not syms:
+            return {}
+        params = {**params, "symbols": ",".join(syms)}
         try:
             return self._paged(url, params, key)
         except requests.HTTPError as e:
             if getattr(e.response, "status_code", None) != 400:
                 raise
-            syms = params["symbols"].split(",")
             if len(syms) == 1:
+                refused.add(syms[0])
                 note = f"Alpaca refused symbol {syms[0]}; skipped"
                 if note not in self.notes:
                     self.notes.append(note)
