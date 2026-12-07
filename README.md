@@ -131,6 +131,8 @@ a paid download is saved before it is processed, so nothing is bought twice. `--
 prices a run without downloading the intraday data, and `--check` verifies the datasets and the
 symbol directory. Example: `python -m tradeagent backtest --source databento --days 60 --estimate-only`.
 
+Results of the 60-session Databento run, with its data limitations: [docs/scanner_backtest_results.md](docs/scanner_backtest_results.md). `python -m tradeagent inspect-backtest <run>` breaks any run down.
+
 The backtest compares the current selection (SPY + QQQ) with the scanner's watchlist using the
 same entry and exit logic (`config/setups_scanner.json` templates, the offline heuristic decider,
 the gate, risk limits, flat 15 minutes before the close) and 0.05% slippage per side (configurable).
