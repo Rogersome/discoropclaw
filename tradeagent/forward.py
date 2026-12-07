@@ -44,6 +44,21 @@ from .state_engine import BookSnapshot
 MODES = ("h2", "scanner")
 STEP_S = 900
 
+# The first reason a setup did not fire, in plain words (numbers dropped so reasons can be counted)
+REASONS = (("spread", "spread over the limit"), ("no quote", "no recent quote"),
+           ("setup_quality", "setup quality under 2"), ("calibrated p", "probability not above 0.60"),
+           ("direction neutral", "no clear direction"), ("direction", "direction not allowed (long only)"),
+           ("no edge after costs", "no edge after costs"), ("H2:", "after 12:00 (H2 rule)"),
+           ("not on the list", "not on the list"), ("risk_state", "risk limit"), ("toxic_flow", "one-sided order flow"),
+           ("volatility unavailable", "not enough history"))
+
+
+def reason_label(reason: str) -> str:
+    for prefix, label in REASONS:
+        if reason.startswith(prefix):
+            return label
+    return reason.split(" (")[0][:40]
+
 
 @dataclass(frozen=True)
 class ForwardSettings:
@@ -84,6 +99,8 @@ class ForwardTest:
         self.last_step: Optional[int] = None
         self.finished_day: Optional[str] = None
         self.stats = {"entry_checks": 0, "entry_blocked_no_quote": 0, "entry_blocked_wide": 0}
+        self.why_not: Dict[str, int] = {}  # today's no-trade reasons, for the progress line
+        self.fired = 0
 
     # ---------------------------------------------------------------- state across restarts
     def _account_path(self) -> Path:
@@ -187,7 +204,16 @@ class ForwardTest:
             rec = a.on_candle(t, candles, book)
             save_risk(self.risk, self.run_dir)
             self.log(f"  {sym} " + summary_line(rec))
+            for g in rec.get("gates", []):
+                if g.get("fire"):
+                    self.fired += 1
+                else:
+                    k = reason_label((g.get("reasons") or ["?"])[0])
+                    self.why_not[k] = self.why_not.get(k, 0) + 1
         self.last_step = t
+        if self.why_not or self.fired:
+            why = ", ".join(f"{k} {v}" for k, v in sorted(self.why_not.items(), key=lambda kv: -kv[1]))
+            self.log(f"  today so far: {self.fired} entries; setups not taken because: {why or 'none'}")
 
     # ---------------------------------------------------------------- after the close
     def end_day(self) -> dict:
@@ -207,7 +233,8 @@ class ForwardTest:
                                "spread_costs": True, "entry_spread_check": True,
                                "quote_max_age_min": self.fs.quote_max_age_min, "mode": self.arm},
                   "arms": {self.arm: m},
-                  "entry_checks_today": dict(self.stats)}
+                  "entry_checks_today": dict(self.stats),
+                  "why_not_today": dict(self.why_not), "entries_today": self.fired}
         (self.run_dir / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         self.log(f"{self.day} done: {len(today)} trades today, net "
                  f"{sum(r['net'] for r in today) * 100:+.2f}% summed; equity ${equity:,.2f}; "
@@ -216,6 +243,7 @@ class ForwardTest:
         self.agents.clear()  # tomorrow's agents read the same journal files
         self.feeds.clear()
         self.stats = {k: 0 for k in self.stats}
+        self.why_not, self.fired = {}, 0
         self.finished_day = self.day
         return report
 

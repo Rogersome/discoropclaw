@@ -213,3 +213,22 @@ def test_best_quote_across_exchanges():
     q = parse_best_quote(crossed, "X")
     assert (q.bid, q.ask) == (10.0, 10.2)  # a stale quote would cross the market: the newest record instead
     assert parse_best_quote({"quotes": {}}, "X") is None
+
+
+def test_no_trade_reasons_are_counted_in_plain_words(tmp_path):
+    from tradeagent.forward import reason_label
+
+    assert reason_label("spread 0.691% > 0.3%") == "spread over the limit"
+    assert reason_label("setup_quality 1 < 2") == "setup quality under 2"
+    assert reason_label("calibrated p(long)=0.552 <= 0.6") == "probability not above 0.60"
+    assert reason_label("direction short not allowed by setup") == "direction not allowed (long only)"
+    assert reason_label("H2: no new entries from 12:00") == "after 12:00 (H2 rule)"
+    clock = Clock(ny_ts(DAY, "08:00"))
+    lines = []
+    ft = ForwardTest(FakeHistory(), SCFG, ACFG, TEMPLATES, ForwardSettings(), tmp_path,
+                     lambda sym, g: FakeFeed(clock, sym, g), log=lines.append, scanner=fake_scanner([]))
+    ft.run(now=clock, sleep=clock.sleep, max_days=1)
+    assert any(x.startswith("  today so far:") and "spread over the limit" in x for x in lines)  # WIDE
+    assert any(x.startswith("  next decisions after the") for x in lines)
+    rep = json.loads((tmp_path / "report.json").read_text())
+    assert rep["why_not_today"]["spread over the limit"] > 0
