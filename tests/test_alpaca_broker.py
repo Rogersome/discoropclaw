@@ -146,3 +146,20 @@ def test_forward_test_trades_through_alpaca_paper(tmp_path, keys):
     assert posted and all(p["symbol"] == "AAA" for p in posted)
     assert not any(q for q, _ in fake.pos.values())  # flat after the day
     assert not (tmp_path / "account.json").exists()  # Alpaca keeps the account
+
+
+def test_busy_answers_are_retried(keys):
+    fake = FakeAlpaca()
+    b = broker(fake)
+    real = fake.request
+    busy = {"n": 2}
+
+    def flaky(method, url, **kw):
+        if method == "POST" and busy["n"]:
+            busy["n"] -= 1
+            return resp({"message": "rate limit exceeded"}, 429)
+        return real(method, url, **kw)
+
+    fake.request = flaky
+    f = b.submit(Order("AAA", 5, "entry", "s"), 1, 10.0, 5.0)
+    assert f is not None and f.qty == 5 and busy["n"] == 0

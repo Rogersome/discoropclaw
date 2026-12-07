@@ -59,7 +59,11 @@ class AlpacaPaperBroker:
 
     # ---------------------------------------------------------------- plumbing
     def _req(self, method: str, path: str, **kw):
-        r = self.http.request(method, PAPER_BASE + path, timeout=15, **kw)
+        for attempt in range(4):  # the rate limit is shared with the data requests of other runs
+            r = self.http.request(method, PAPER_BASE + path, timeout=15, **kw)
+            if r.status_code not in (429, 500, 502, 503, 504) or attempt == 3:
+                break
+            self.sleep(min(2.0 ** attempt * 2, 15.0))
         if r.status_code in (401, 403) and path == "/v2/account":
             raise ValueError(f"Alpaca refused the keys (HTTP {r.status_code}): {r.text[:200]}")
         if r.status_code == 404:

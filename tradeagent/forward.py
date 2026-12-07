@@ -215,7 +215,11 @@ class ForwardTest:
                     block = f"spread {spread_pct((q,)):.3f}% > {self.scfg.max_spread_pct}%"
             a.session = session
             a.entry_block_reason = block
-            rec = a.on_candle(t, candles, book)
+            try:
+                rec = a.on_candle(t, candles, book)
+            except Exception as e:  # a broker or network error: this name waits for the next step
+                self.log(f"  {sym}: step failed ({type(e).__name__}: {e}); the next step tries again")
+                continue
             save_risk(self.risk, self.run_dir)
             self.log(f"  {sym} " + summary_line(rec))
             for g in rec.get("gates", []):
