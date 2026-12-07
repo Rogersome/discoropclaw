@@ -400,10 +400,11 @@ class AlpacaHistory:
                 out[sym] = to_day_data(bars, date, self.bar_minutes, session)
         return out
 
-    def quotes_before(self, symbols: Sequence[str], ts: int, window_s: int = 20) -> Dict[str, Optional[Quote]]:
+    def quotes_before(self, symbols: Sequence[str], ts: int, window_s: int = 2) -> Dict[str, Optional[Quote]]:
         """Best bid and ask just before `ts` for several symbols in one request: the last `window_s`
-        seconds of consolidated quotes (each exchange's latest within a minute of the newest). A
-        symbol with no quote in that window is asked on its own over the last 30 minutes."""
+        seconds of consolidated quotes (each exchange's latest). Liquid names update hundreds of
+        times a second, so a longer window only downloads more of the same (SPY alone fills pages).
+        A symbol with no quote in that window is asked on its own over the last 30 minutes."""
         symbols = sorted(set(symbols))
         if not symbols:
             return {}
