@@ -8,11 +8,12 @@ order-execution or live-trading code was changed.
 | v1 | `runs/bt-db-60d` | first run: flat 0.05% slippage, spread filter on the 09:25 list |
 | v2 | `runs/bt-db-60d-v2` | the three fixes below ([v2 section](#v2-after-the-three-fixes)) |
 
-**Status: no demonstrated edge.**
+**Status: no demonstrated edge for the scanner.**
 - v1: the scanner arm lost money.
-- v2: it is slightly positive but within noise. Its lead over SPY + QQQ is about 0.2 standard
-  errors, and several things changed at once.
-- Next: a test on a fresh period, with hypotheses written down before running it (end of this document).
+- v2: it was slightly positive but within noise.
+- Fresh period (2026-06-16 to 09-10, hypotheses fixed beforehand): H1 and H2 were both
+  **not shown** ([out-of-sample section](#out-of-sample-test-2026-06-16-to-2026-09-10)).
+- H3 (SPY + QQQ), written down before the one-year Alpaca results, is at the end of this document.
 
 The sections up to "Recommendations" describe v1.
 
@@ -243,3 +244,44 @@ and prints them in report.md):
 Nothing else is evaluated, so the result cannot be another pick among many slices. If H2 holds
 on fresh data, it would be worth paper trading. If it fails, the scanner's value lies in finding
 movers, not in this entry/exit logic.
+
+## Out-of-sample test: 2026-06-16 to 2026-09-10
+
+Command: `backtest --source databento --days 60 --end 2026-09-10 --out runs/bt-db-oos`.
+
+This period was not used to form any hypothesis. The v2 settings and the pre-registered H2 arm
+were unchanged.
+
+| | SPY + QQQ | Scanner | H2 (long, 09:25 list, before 12:00) |
+|---|---|---|---|
+| Trades | 55 | 99 | 45 |
+| Avg net per trade (± se) | +0.052% (± 0.041) | −0.077% (± 0.175) | +0.051% (± 0.254) |
+| t | 1.27 | −0.44 | 0.20 |
+| Total / max drawdown | +0.57% / 0.25% | −0.72% / 4.21% | +0.52% / 2.64% |
+
+- **H1**, scanner beats SPY + QQQ per trade: **not shown** (difference −0.129% ± 0.180%, t −0.72).
+- **H2**, the long, 09:25-list, before-noon variant makes money per trade: **not shown**
+  (+0.051% ± 0.254%, t 0.20, 45 trades).
+
+H2's in-sample figure (+0.97% per trade on 23 trades) did not repeat. It was most likely noise,
+which is why it was tested on fresh data before being trusted.
+
+The scanner still finds movers: its names ranged 8.7% a day against 1.1% for SPY and QQQ. But
+these entry and exit rules, with the offline decider, do not make money on them. 21% of entry
+checks on flat names were blocked for spreads over 0.3%.
+
+## H3 (written 2026-12-07, before the one-year Alpaca results were seen)
+
+The SPY + QQQ arm was small and positive in both independent periods run with the same settings:
+- v2: +0.098% per trade, 37 trades
+- the out-of-sample test: +0.052%, 55 trades
+
+Pooled, that is about +0.07% per trade, t about 2.1. This was noticed after many arms and periods
+had been looked at, so it is only a hypothesis.
+
+- **H3:** on the one-year Alpaca run (`runs/bt-alpaca-1y`, 2025-06-16 to 2026-06-12, settings
+  unchanged), the SPY + QQQ arm's average net return per trade is above zero, with t ≥ 1.65 and at
+  least 30 trades.
+- **Caveat even if it holds:** +0.07% per trade at about one trade a day is a thin edge. It turns
+  negative with about 0.05% more slippage per side, and is worth about 2–3% a year at the
+  current sizing.
