@@ -129,6 +129,33 @@ def parse_latest_quote(payload: dict, symbol: str) -> Optional[Quote]:
     return None
 
 
+def parse_best_quote(payload: dict, symbol: str, window_s: float = 60.0) -> Optional[Quote]:
+    """Best bid and best ask across exchanges from consolidated (SIP) quote records. The SIP carries
+    each exchange's own quote, so the single latest record can be one exchange's wide quote rather
+    than the market's best: take each exchange's latest bid and ask within window_s of the newest
+    record. Falls back to the newest record if that would leave the market locked or crossed."""
+    rows = (payload.get("quotes") or {}).get(symbol) or []
+    if isinstance(rows, dict):
+        rows = [rows]
+    recs = sorted(((parse_utc(q["t"]), q) for q in rows if q.get("bp") and q.get("ap")),
+                  key=lambda x: x[0], reverse=True)
+    if not recs:
+        return None
+    newest = recs[0][0]
+    bids: Dict[str, float] = {}
+    asks: Dict[str, float] = {}
+    for t, q in recs:
+        if newest - t > window_s:
+            break
+        bids.setdefault(str(q.get("bx", "?")), float(q["bp"]))
+        asks.setdefault(str(q.get("ax", "?")), float(q["ap"]))
+    bid, ask = max(bids.values()), min(asks.values())
+    if not ask > bid > 0:
+        q = recs[0][1]
+        return Quote(int(newest), float(q["bp"]), float(q["ap"]))
+    return Quote(int(newest), bid, ask)
+
+
 def aggregate_regular(bars: Sequence[Candle], date: str, minutes: int, session: Session) -> Tuple[Candle, ...]:
     """Regular-session candles of `minutes` built from smaller bars (gaps leave no candle)."""
     t0, t1 = ny_ts(date, session.open), ny_ts(date, session.close)
@@ -323,11 +350,11 @@ class AlpacaHistory:
     def quote_before(self, symbol: str, ts: int) -> Optional[Quote]:
         end = min(ts - 1, int(self._latest_allowed()))
         params = {"symbols": symbol, "end": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end)),
-                  "start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end - 3 * 3600)),
-                  "limit": 1, "sort": "desc", "feed": self.feed}
+                  "start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end - 30 * 60)),
+                  "limit": 1000, "sort": "desc", "feed": self.feed}
         raw = self._cached("quotes", params, lambda: self._get(f"{DATA}/v2/stocks/quotes", params),
                            keep=self._final(ts))
-        return parse_latest_quote(raw, symbol)
+        return parse_best_quote(raw, symbol) if self.feed == "sip" else parse_latest_quote(raw, symbol)
 
     def splits(self, symbols: Sequence[str], start: str, end: str) -> Dict[str, List[str]]:
         out: Dict[str, List[str]] = {}

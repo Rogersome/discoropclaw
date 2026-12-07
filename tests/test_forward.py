@@ -193,3 +193,23 @@ def test_alpaca_history_respects_the_free_plans_delay_and_types_etfs(tmp_path, m
     if any("timeframe" in p for p in asked):
         p = [p for p in asked if "timeframe" in p][-1]
         assert calendar.timegm(time.strptime(p["end"], "%Y-%m-%dT%H:%M:%SZ")) <= now - 15 * 60
+
+
+def test_best_quote_across_exchanges():
+    """One exchange's wide quote must not stand for the market's spread."""
+    from tradeagent.universe import parse_best_quote
+
+    t0 = "2026-12-07T15:14:"
+    payload = {"quotes": {"RBLX": [
+        {"t": t0 + "50.5Z", "bx": "Z", "bp": 63.00, "ax": "Z", "ap": 63.20},  # newest: one venue, 0.32% wide
+        {"t": t0 + "40Z", "bx": "Q", "bp": 63.08, "ax": "Q", "ap": 63.10},
+        {"t": t0 + "30Z", "bx": "P", "bp": 63.09, "ax": "N", "ap": 63.11},
+        {"t": "2026-12-07T15:10:00Z", "bx": "V", "bp": 63.50, "ax": "V", "ap": 63.60},  # older than a minute
+    ]}}
+    q = parse_best_quote(payload, "RBLX")
+    assert (q.bid, q.ask) == (63.09, 63.10) and q.ts == 1796656490  # 15:14:50 UTC, the newest record
+    crossed = {"quotes": {"X": [{"t": t0 + "50Z", "bx": "Z", "bp": 10.0, "ax": "Z", "ap": 10.2},
+                                {"t": t0 + "45Z", "bx": "Q", "bp": 10.3, "ax": "Q", "ap": 10.4}]}}
+    q = parse_best_quote(crossed, "X")
+    assert (q.bid, q.ask) == (10.0, 10.2)  # a stale quote would cross the market: the newest record instead
+    assert parse_best_quote({"quotes": {}}, "X") is None

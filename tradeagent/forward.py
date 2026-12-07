@@ -292,4 +292,9 @@ class ForwardTest:
                 if max_days and days >= max_days:
                     return
             else:
+                if arg < 1800 and self.day == ny_date(t) and self.finished_day != self.day:
+                    nxt = t + arg - self.fs.step_delay_s
+                    m = int(ny_minute(nxt))
+                    self.log(f"  next decisions after the {m // 60:02d}:{m % 60:02d} New York candle closes "
+                             f"({time.strftime('%H:%M', time.localtime(t + arg))} your time); waiting")
                 sleep(arg)
