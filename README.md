@@ -37,7 +37,9 @@ Fees: `costs.taker_fee_bps` in `config/agent.json` is set to a conservative 40 b
 to what a small retail account pays than to institutional rates. Set it to your actual tier.
 
 The paper loop wakes 2 seconds after each candle closes (15-minute candles by default), so leave it
-running under `tmux`, `systemd` or similar. Run `review` once a day.
+running under `tmux`, `systemd` or similar. Run `review` once a day. To run it on a cloud server
+(Google Cloud free trial or any Ubuntu VPS), see [docs/server_google_cloud.md](docs/server_google_cloud.md)
+and the scripts in `deploy/`.
 
 **`CERTIFICATE_VERIFY_FAILED` / "self-signed certificate"?** Antivirus HTTPS scanning, a work VPN or
 a proxy is re-signing HTTPS traffic. `pip install -r requirements.txt` installs `truststore`, which

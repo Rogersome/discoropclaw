@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Run tradeagent with the keys from ~/.config/tradeagent/env, from the repository folder
+# (so cache/ and runs/ are the repository's). Examples:
+#   deploy/ta backtest --check --source databento
+#   deploy/ta backtest --source alpaca --days 250 --end 2026-06-12 --out runs/bt-alpaca-1y
+set -euo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENV_FILE="${TRADEAGENT_ENV:-$HOME/.config/tradeagent/env}"
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+else
+  echo "No keys file at $ENV_FILE (run: bash deploy/setup_server.sh)" >&2
+fi
+cd "$REPO"
+exec "$REPO/.venv/bin/python" -m tradeagent "$@"

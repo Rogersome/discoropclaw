@@ -1,0 +1,23 @@
+# Template: deploy/setup_server.sh fills in @USER@, @REPO@ and @ENV_FILE@ and installs it as
+# /etc/systemd/system/tradeagent-forward.service. It does not start it; see docs/server_google_cloud.md.
+[Unit]
+Description=tradeagent forward test (paper only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@REPO@
+EnvironmentFile=@ENV_FILE@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@REPO@/.venv/bin/python -m tradeagent paper-scanner $FORWARD_ARGS
+# Same as Ctrl+C, so the bot prints "Stopped" and exits cleanly.
+KillSignal=SIGINT
+TimeoutStopSec=30
+# Network errors end the process; start again after 2 minutes. The forward test resumes the day.
+Restart=always
+RestartSec=120
+
+[Install]
+WantedBy=multi-user.target
