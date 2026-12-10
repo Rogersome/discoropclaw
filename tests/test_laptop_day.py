@@ -214,3 +214,26 @@ def test_backtest_alpaca_rate_option(monkeypatch, tmp_path):
     assert h.min_gap == pytest.approx(0.5)
     h = make_history(SimpleNamespace(source="alpaca", cache=str(tmp_path)), scfg)  # scan has no such option
     assert h.min_gap == pytest.approx(60 / 180)
+
+
+def test_phone_progress_line():
+    line = "2025-06-23: 1422 candidates | day 25/250, 30m 01s elapsed, about 4h 30m 10s left, 180 requests"
+    out = LD.progress(line)
+    assert out.startswith("▓░░░░░░░░░ 10%  day 25/250, about 4h 30m 10s left\n") and out.endswith(line)
+    assert LD.progress("Alpaca OK (320 SPY candles)") == "Alpaca OK (320 SPY candles)"
+
+
+def test_ntfy_posts_and_never_raises():
+    sent = []
+    n = LD.Ntfy("ta-test", post=lambda url, **kw: sent.append((url, kw)))
+    n.send("day 5/250", priority="high", tags="warning")
+    url, kw = sent[0]
+    assert url == "https://ntfy.sh/ta-test" and kw["data"] == "day 5/250".encode("utf-8")
+    assert kw["headers"] == {"Title": "tradeagent", "Priority": "high", "Tags": "warning"} and kw["timeout"] == 10
+
+    def down(url, **kw):
+        raise OSError("no network")
+
+    n = LD.Ntfy("ta-test", post=down)
+    n.send("x")
+    assert n.failures == 1

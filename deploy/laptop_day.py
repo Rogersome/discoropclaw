@@ -16,12 +16,18 @@ What it does:
 
 Options: --no-forward, --no-backtest, --forward-args "--mode h2 --broker alpaca-paper",
 --backtest-args "backtest --source alpaca --days 250 ...". No Databento runs: they cost money.
+
+Watch it on your phone: --ntfy <topic> also sends every status line to https://ntfy.sh/<topic>.
+Open that address in the phone's browser, or subscribe to the topic in the free ntfy app for push
+notifications. Pick a long random topic: anyone who knows it can read the messages (progress lines
+and the final hypotheses summary; never keys).
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import os
+import re
 import subprocess
 import sys
 import time
@@ -83,6 +89,51 @@ def section(path: Path, heading: str) -> List[str]:
         if out or ln.startswith(heading):
             out.append(ln)
     return out
+
+
+DAY_RE = re.compile(r"day (\d+)/(\d+)")
+LEFT_RE = re.compile(r"about ([\dhms ]+?) left")
+
+
+def progress(line: str) -> str:
+    """A phone-friendly version of a backtest day line; other lines unchanged."""
+    m = DAY_RE.search(line)
+    if not m:
+        return line
+    done, total = int(m.group(1)), int(m.group(2))
+    pct = 100 * done / max(total, 1)
+    bar = "▓" * int(pct // 10) + "░" * (10 - int(pct // 10))
+    left = LEFT_RE.search(line)
+    return f"{bar} {pct:.0f}%  day {done}/{total}" + (f", about {left.group(1)} left" if left else "") \
+        + f"\n{line}"
+
+
+class Ntfy:
+    """Sends messages to an ntfy.sh topic. Never raises: a phone message is not worth stopping for."""
+
+    def __init__(self, topic: str, server: str = "https://ntfy.sh", post=None):
+        self.url = f"{server.rstrip('/')}/{topic}"
+        self.failures = 0
+        self._post = post
+        if post is None:
+            try:
+                import truststore  # same TLS setup as the app (antivirus or proxies that re-sign HTTPS)
+
+                truststore.inject_into_ssl()
+            except Exception:
+                pass
+            import requests
+
+            self._post = requests.post
+
+    def send(self, message: str, title: str = "tradeagent", priority: str = "default", tags: str = "") -> None:
+        headers = {"Title": title, "Priority": priority}
+        if tags:
+            headers["Tags"] = tags
+        try:
+            self._post(self.url, data=message.encode("utf-8"), headers=headers, timeout=10)
+        except Exception:
+            self.failures += 1
 
 
 @dataclass
@@ -211,7 +262,7 @@ def supervise(jobs: List[Job], env: Dict[str, str], say: Callable[[str], None],
                     ln = last_line(j.log) if not j.done else ""
                     if ln and shown.get(j.name) != ln:
                         shown[j.name] = ln
-                        say(f"{j.name}: {ln[:160]}")
+                        say(f"{j.name}: {progress(ln[:200])}")
                 next_status = t + status_every_s
             sleep(tick_s)
     except KeyboardInterrupt:
@@ -229,6 +280,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--no-forward", action="store_true")
     ap.add_argument("--backtest-args", default=BACKTEST)
     ap.add_argument("--forward-args", default=FORWARD)
+    ap.add_argument("--ntfy", default=os.environ.get("NTFY_TOPIC", ""),
+                    help="also send status lines to https://ntfy.sh/<topic> (watch on your phone)")
     a = ap.parse_args(argv)
     missing = [k for k in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY") if not os.environ.get(k)]
     if missing:
@@ -241,16 +294,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
 
+    phone = Ntfy(a.ntfy) if a.ntfy else None
+    pending: List[str] = []  # the lines of one multi-line message (the hypotheses summary)
+
     def say(msg: str) -> None:
         print(f"[{dt.datetime.now():%m-%d %H:%M}] {msg}", flush=True)
+        if phone is None:
+            return
+        if msg.startswith("  "):  # continuation lines arrive one by one: send them together
+            pending.append(msg.strip())
+            return
+        if pending:
+            phone.send("\n".join(pending), title="Backtest result", tags="white_check_mark")
+            pending.clear()
+        bad = any(w in msg for w in ("stopped", "Stopping", "not restarting"))
+        phone.send(msg, priority="high" if bad else "default", tags="warning" if bad else "")
 
     awake = keep_awake(True)
     say("Paper only. " + ("Windows will stay awake while this window is open. " if awake else "")
         + "Ctrl+C stops everything.")
+    if phone is not None:
+        print(f"Phone: open {phone.url} (or subscribe to '{a.ntfy}' in the ntfy app).")
     try:
         supervise(jobs, env, say)
     finally:
         keep_awake(False)
+        if phone is not None and pending:
+            phone.send("\n".join(pending), title="Backtest result", tags="white_check_mark")
     return 0
 
 
