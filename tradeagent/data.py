@@ -266,12 +266,31 @@ class AlpacaFeed:
         self.session = requests.Session()
         self.session.headers.update({"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret})
 
+    RETRIES = 4  # rate limits (429), server errors and dropped connections: wait 1, 2, 4 s, then give up
+
     def _get(self, url: str, **params):
-        r = self.session.get(url, params=params, timeout=self.timeout_s)
-        if r.status_code in (401, 403):
-            raise ValueError(f"Alpaca refused the keys (HTTP {r.status_code}): {r.text[:200]}")
-        r.raise_for_status()
-        return r.json()
+        import requests
+
+        for attempt in range(self.RETRIES):
+            last = attempt == self.RETRIES - 1
+            try:
+                r = self.session.get(url, params=params, timeout=self.timeout_s)
+            except (requests.ConnectionError, requests.Timeout):
+                if last:
+                    raise
+                self._sleep(2 ** attempt)
+                continue
+            if r.status_code in (401, 403):
+                raise ValueError(f"Alpaca refused the keys (HTTP {r.status_code}): {r.text[:200]}")
+            if (r.status_code == 429 or r.status_code >= 500) and not last:
+                self._sleep(min(30.0, float(r.headers.get("Retry-After") or 2 ** attempt)))
+                continue
+            r.raise_for_status()
+            return r.json()
+
+    @staticmethod
+    def _sleep(seconds: float) -> None:
+        time.sleep(seconds)
 
     def _iso(self, ts: float) -> str:
         import datetime as dt

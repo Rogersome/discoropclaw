@@ -235,13 +235,21 @@ class AlpacaHistory:
             return self._get_locked(url, params)
 
     def _get_locked(self, url: str, params: dict):
+        import requests
+
         for attempt in range(6):
             wait = self._last + self.min_gap - time.time()
             if wait > 0:
                 time.sleep(wait)
             self._last = time.time()
             self.calls += 1
-            r = self.http.get(url, params=params, timeout=self.timeout_s)
+            try:
+                r = self.http.get(url, params=params, timeout=self.timeout_s)
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 5:
+                    raise
+                time.sleep(2 ** attempt)
+                continue
             if r.status_code == 429 or r.status_code >= 500:
                 time.sleep(float(r.headers.get("Retry-After") or 2 ** attempt))
                 continue

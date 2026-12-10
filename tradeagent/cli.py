@@ -343,7 +343,8 @@ def make_history(args, scfg, log=print):
         return DatabentoHistory(args.cache or "cache/databento", scfg.bar_minutes, args.max_cost, log=log)
     from .universe import AlpacaHistory
 
-    return AlpacaHistory(args.cache or "cache/alpaca", scfg.data_feed, scfg.bar_minutes)
+    return AlpacaHistory(args.cache or "cache/alpaca", scfg.data_feed, scfg.bar_minutes,
+                         per_minute=getattr(args, "alpaca_per_minute", None) or 180)
 
 
 DATABENTO_HINT = """\
@@ -650,6 +651,9 @@ def main(argv=None) -> int:
     bt.add_argument("--estimate-only", action="store_true", help="Databento: price the run, download only daily data")
     bt.add_argument("--check", action="store_true", help="check the data source's datasets and schemas, then stop")
     bt.add_argument("--cache", default=None, help="default: cache/<source>")
+    bt.add_argument("--alpaca-per-minute", type=int, default=180,
+                    help="Alpaca requests per minute (the free plan allows about 200 for the whole account; "
+                         "lower it while a forward test shares the account)")
     bt.add_argument("--out", default="runs/backtest-scanner")
     bt.set_defaults(fn=cmd_backtest)
 

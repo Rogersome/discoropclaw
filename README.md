@@ -39,7 +39,9 @@ to what a small retail account pays than to institutional rates. Set it to your 
 The paper loop wakes 2 seconds after each candle closes (15-minute candles by default), so leave it
 running under `tmux`, `systemd` or similar. Run `review` once a day. To run it on a cloud server
 (Google Cloud free trial or any Ubuntu VPS), see [docs/server_google_cloud.md](docs/server_google_cloud.md)
-and the scripts in `deploy/`.
+and the scripts in `deploy/`. To leave the laptop running unattended (Windows kept awake, the
+one-year Alpaca backtest plus the forward test, restarted after network drops, logs in `runs/logs/`):
+`.venv\Scripts\python deploy\laptop_day.py`. Plug the laptop in and keep the lid open.
 
 **`CERTIFICATE_VERIFY_FAILED` / "self-signed certificate"?** Antivirus HTTPS scanning, a work VPN or
 a proxy is re-signing HTTPS traffic. `pip install -r requirements.txt` installs `truststore`, which
