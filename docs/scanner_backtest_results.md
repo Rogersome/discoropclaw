@@ -8,12 +8,15 @@ order-execution or live-trading code was changed.
 | v1 | `runs/bt-db-60d` | first run: flat 0.05% slippage, spread filter on the 09:25 list |
 | v2 | `runs/bt-db-60d-v2` | the three fixes below ([v2 section](#v2-after-the-three-fixes)) |
 
-**Status: no demonstrated edge for the scanner.**
+**Status: no demonstrated edge anywhere.**
 - v1: the scanner arm lost money.
 - v2: it was slightly positive but within noise.
 - Fresh period (2026-06-16 to 09-10, hypotheses fixed beforehand): H1 and H2 were both
   **not shown** ([out-of-sample section](#out-of-sample-test-2026-06-16-to-2026-09-10)).
-- H3 (SPY + QQQ), written down before the one-year Alpaca results, is at the end of this document.
+- One-year Alpaca run (2025-06-16 to 2026-06-12): H1, H2, H3 and H4 all **not shown**; SPY + QQQ
+  and the opening-range breakout lost money reliably
+  ([results](#one-year-alpaca-run-2025-06-16-to-2026-06-12-results)).
+- Live trading is not justified by any of these results.
 
 The sections up to "Recommendations" describe v1.
 
@@ -322,3 +325,37 @@ period here is a fresh test. Code: `tradeagent/orb.py`, the backtest's "orb" arm
 - Fills happen at the breakout level plus costs, with no queue or impact model.
 - Selection at 09:35 assumes real-time data. Live, that needs real-time consolidated volume; the
   free Alpaca plan gives only IEX volume in real time.
+
+## One-year Alpaca run (2025-06-16 to 2026-06-12): results
+
+Run 2026-12-10 on the laptop: `backtest --source alpaca --days 250 --end 2026-06-12 --out
+runs/bt-alpaca-1y`, settings as fixed above, about 12 hours. Verdicts by the pre-registered rule
+(t ≥ 1.65 one-sided, at least 30 trades):
+
+| Hypothesis | Average net per trade | t | Trades | Verdict |
+|---|---|---|---|---|
+| H1: scanner beats SPY + QQQ | -0.346% ± 0.267% (difference) | -1.30 | 96 vs 185 | not shown |
+| H2: long, 09:25 list, entries before 12:00 | -0.134% ± 0.180% | -0.74 | 172 | not shown |
+| H3: SPY + QQQ makes money | -0.038% ± 0.016% | -2.27 | 185 | not shown |
+| H4: opening-range breakout makes money | -0.685% ± 0.022% | -31.35 | 3923 | not shown |
+
+H4's average result in units of its stop distance (R) was -0.554. Because H4 failed its primary
+test, the two Databento runs it would also have needed cannot change the verdict and were not run.
+
+**Reading:**
+- **H3 reversed sign.** SPY + QQQ was slightly positive in the two shorter periods and reliably
+  (if slightly) negative over the year. Its round-trip costs are about 0.03%, so before costs it
+  made roughly nothing: the offline decider's entries and exits have no edge on these two ETFs.
+- **H1 and H2:** the scanner and its H2 variant lost money, within noise. Three independent tests
+  now agree: no edge.
+- **H4 lost on almost every trade, before costs too.** R is measured on prices alone, so -0.554 R
+  is not a cost effect.
+
+**A flaw in the H4 test, found after seeing the result (post hoc):** the stop is 10% of the daily
+ATR, and the backtest uses 5-minute bars. For stocks in play at the open, one 5-minute bar often
+spans more than that, and the rule "entry and stop inside the same bar count as stopped" then
+books a full loss whenever a bar touches both, whatever their real order. A faithful simulation
+needs bars much finer than the stop (1-minute bars at least). So this run is a fair test of "ORB on
+5-minute bars", not of the paper's strategy. The verdict stands as recorded. A re-test on 1-minute bars would be a new
+hypothesis, to be fixed in writing and run on sessions no test has used (before 2025-06-16).
+
