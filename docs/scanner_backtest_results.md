@@ -16,6 +16,8 @@ order-execution or live-trading code was changed.
 - One-year Alpaca run (2025-06-16 to 2026-06-12): H1, H2, H3 and H4 all **not shown**; SPY + QQQ
   and the opening-range breakout lost money reliably
   ([results](#one-year-alpaca-run-2025-06-16-to-2026-06-12-results)).
+- H5, a 15-minute opening-range breakout with a wider stop, was fixed on 2026-12-10 before any run
+  ([H5](#h5-15-minute-opening-range-breakout-written-2026-12-10-before-any-run)); not run yet.
 - Live trading is not justified by any of these results.
 
 The sections up to "Recommendations" describe v1.
@@ -358,4 +360,44 @@ books a full loss whenever a bar touches both, whatever their real order. A fait
 needs bars much finer than the stop (1-minute bars at least). So this run is a fair test of "ORB on
 5-minute bars", not of the paper's strategy. The verdict stands as recorded. A re-test on 1-minute bars would be a new
 hypothesis, to be fixed in writing and run on sessions no test has used (before 2025-06-16).
+
+## H5: 15-minute opening-range breakout (written 2026-12-10, before any run)
+
+**Why.** H4's stop (10% of the ATR) was often narrower than one 5-minute bar at the open, so
+5-minute bars could not say whether the entry or the stop came first (see the flaw note above).
+Testing the same rules on longer bars would make that worse: a longer bar touches both levels even
+more often. H5 changes the strategy instead. It uses a longer opening range, and puts the stop at the
+range's other side. That stop is usually several 5-minute bars away, so 5-minute bars can simulate
+it, and entries start after the first 15 minutes, when spreads are narrower.
+
+This idea came after seeing H4's result on 2025-06-16 to 2026-06-12, so it is tested only on
+sessions no test has used.
+
+**Rules (fixed).** As H4 (universe, top 20, costs, size, exit at the close), except:
+- **Opening range:** 09:30–09:45, the first three 5-minute bars as one candle.
+- **In play:** 09:30–09:45 volume over its average in the previous 14 sessions (at least 10 of
+  them), at least 1.0. The top 20 by that ratio.
+- **Direction:** the range candle up (close above open) trades long, down short, flat not at all.
+- **Entry:** a stop order at the range high (long) or low (short), from 09:45. A bar that opens
+  beyond the level fills at its open.
+- **Stop:** the other side of the opening range (its low for a long, its high for a short), fixed
+  for the day. A bar opening beyond it fills at its open. Entry and stop in the same 5-minute bar
+  count as stopped; such exits are labelled `stop_same_bar` so their share can be seen.
+- **Exit:** the stop, or the close of the last regular-session bar.
+- **Costs and size:** as H4: half the quoted spread at entry and exit, plus 0.01% slippage and
+  0.5 bp fee per side (0.25% a side with no quote); 20% of start-of-day equity per trade.
+
+Code: `tradeagent/orb.py` (`SPEC15`), the backtest's `orb15` arm.
+
+**Decision rule.**
+- Test period: the 250 sessions ending 2025-06-13 (about 2024-06-14 to 2025-06-13), Alpaca data.
+  Command: `backtest --source alpaca --days 250 --end 2025-06-13 --out runs/bt-alpaca-h5`.
+- H5 **holds** if the average net return per trade there has t ≥ 1.65 (one-sided) with at least
+  30 trades. Anything else is "not shown".
+- This is the only test of H5. No other range length, stop rule or period will be reported as its
+  result. Any further variant needs its own written hypothesis and sessions before 2024-06-14.
+- The same run also produces H1–H4 figures for these sessions. They are extra out-of-sample
+  evidence only; the verdicts recorded above stand.
+- If H5 holds, the next step is a paper forward test, not live trading. Live, the 09:45 selection
+  needs real-time consolidated volume, which the free Alpaca plan does not give (IEX only).
 

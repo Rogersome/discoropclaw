@@ -1,4 +1,4 @@
-"""Opening-range breakout (ORB) on stocks in play: hypothesis H4.
+"""Opening-range breakout (ORB) on stocks in play: hypotheses H4 (SPEC) and H5 (SPEC15).
 
 The design follows Zarattini, Barbon & Aziz, "A Profitable Day Trading Strategy for the U.S.
 Equity Market" (2024), as recalled, not tuned on this project's data. The rules are fixed in
@@ -20,8 +20,16 @@ docs/scanner_backtest_results.md before any run:
   size          20% of the account's start-of-day equity per trade (20 names x 20% is the paper's
                 4x maximum gross)
 
-The selection at 09:35 needs the opening bar as it closes: real-time data, unlike the scanner's
-15-minute delayed scans. Live, that means real-time consolidated volume.
+H5 (SPEC15, fixed in the same document on 2026-12-10 before any run) changes three things: the
+opening range is 09:30-09:45 (relative volume over the same window), entries start at 09:45, and
+the stop is the other side of the opening range instead of 10% of the ATR. A stop that wide is
+usually several 5-minute bars away, so 5-minute bars can tell which came first.
+
+Entry and stop inside the same bar are reported as exit "stop_same_bar", so the worst-case rule's
+share of the losses can be counted.
+
+The selection at 09:35 (09:45 for H5) needs the opening bars as they close: real-time data, unlike
+the scanner's 15-minute delayed scans. Live, that means real-time consolidated volume.
 """
 from __future__ import annotations
 
@@ -45,9 +53,17 @@ class ORBSpec:
     stop_atr_frac: float = 0.10
     position_frac: float = 0.20
     no_quote_half_spread: float = 0.0025
+    range_minutes: int = 5  # the opening range: 09:30 to 09:30 + this
+    stop: str = "atr"  # "atr": stop_atr_frac of the 14-day ATR from the entry; "range": the range's other side
+    setup: str = "orb5"  # the trade rows' setup label
 
 
-SPEC = ORBSpec()
+SPEC = ORBSpec()  # H4
+SPEC15 = ORBSpec(range_minutes=15, stop="range", setup="orb15")  # H5
+
+
+def range_end(date: str, spec: ORBSpec = SPEC) -> int:
+    return ny_ts(date, "09:30") + spec.range_minutes * 60
 
 
 def eligible(daily: Sequence[DailyBar], split_dates: Sequence[str], spec: ORBSpec = SPEC) -> Optional[float]:
@@ -63,9 +79,10 @@ def eligible(daily: Sequence[DailyBar], split_dates: Sequence[str], spec: ORBSpe
     return atr_d if atr_d > spec.min_atr_dollars else None
 
 
-def opening_bar(bars: Sequence[Candle], date: str) -> Optional[Candle]:
-    """09:30-09:35 as one candle (from 5-minute or finer bars)."""
-    t0, t1 = ny_ts(date, "09:30"), ny_ts(date, "09:35")
+def opening_bar(bars: Sequence[Candle], date: str, spec: ORBSpec = SPEC) -> Optional[Candle]:
+    """The opening range (09:30-09:35 for H4, 09:30-09:45 for H5) as one candle, from 5-minute or
+    finer bars."""
+    t0, t1 = ny_ts(date, "09:30"), range_end(date, spec)
     inside = [b for b in bars if t0 <= b.ts_open and b.ts_close <= t1]
     if not inside:
         return None
@@ -76,8 +93,9 @@ def opening_bar(bars: Sequence[Candle], date: str) -> Optional[Candle]:
 
 def opening_rvol(first: Candle, history: Sequence[Tuple[str, tuple]], bar_minutes: int,
                  spec: ORBSpec = SPEC) -> Optional[float]:
-    """First-5-minute volume over its average in the previous sessions (volume profiles)."""
-    base = [_profile_window(p, bar_minutes, "09:30", 9 * 60 + 35) for _, p in history[-spec.rvol_days:]
+    """The opening range's volume over its average in the previous sessions (volume profiles)."""
+    end_min = 9 * 60 + 30 + spec.range_minutes
+    base = [_profile_window(p, bar_minutes, "09:30", end_min) for _, p in history[-spec.rvol_days:]
             if p and p[-1] > 0]
     if len(base) < spec.rvol_min_days or sum(base) <= 0:
         return None
@@ -93,9 +111,8 @@ def simulate(bars: Sequence[Candle], date: str, close_hhmm: str, first: Candle, 
         side, level = -1, first.low
     else:
         return None
-    t935, close_ts = ny_ts(date, "09:35"), ny_ts(date, close_hhmm)
-    day = sorted((b for b in bars if b.ts_open >= t935 and b.ts_close <= close_ts), key=lambda b: b.ts_open)
-    stop_dist = spec.stop_atr_frac * atr_d
+    start, close_ts = range_end(date, spec), ny_ts(date, close_hhmm)
+    day = sorted((b for b in bars if b.ts_open >= start and b.ts_close <= close_ts), key=lambda b: b.ts_open)
     entry = None
     for i, b in enumerate(day):
         if entry is None:
@@ -103,10 +120,17 @@ def simulate(bars: Sequence[Candle], date: str, close_hhmm: str, first: Candle, 
             if not hit:
                 continue
             px = max(level, b.open) if side > 0 else min(level, b.open)
-            entry = {"entry_ts": b.ts_open, "entry_px": px, "stop": px - side * stop_dist, "direction":
+            if spec.stop == "range":
+                stop = first.low if side > 0 else first.high
+            else:
+                stop = px - side * spec.stop_atr_frac * atr_d
+            stop_dist = side * (px - stop)
+            if stop_dist <= 0:
+                return None
+            entry = {"entry_ts": b.ts_open, "entry_px": px, "stop": stop, "direction":
                      "long" if side > 0 else "short", "stop_dist": stop_dist, "side": side}
-            if (b.low <= entry["stop"]) if side > 0 else (b.high >= entry["stop"]):
-                return {**entry, "exit_ts": b.ts_close, "exit_px": entry["stop"], "exit": "stop"}  # the worse case
+            if (b.low <= entry["stop"]) if side > 0 else (b.high >= entry["stop"]):  # the worse case
+                return {**entry, "exit_ts": b.ts_close, "exit_px": entry["stop"], "exit": "stop_same_bar"}
             continue
         if (b.low <= entry["stop"]) if side > 0 else (b.high >= entry["stop"]):
             px = min(entry["stop"], b.open) if side > 0 else max(entry["stop"], b.open)
@@ -138,7 +162,7 @@ def day_trades(date: str, close_hhmm: str, candidates: Sequence[str], bars_by_sy
         atr_d = eligible(daily_by_sym.get(sym, ()), splits.get(sym, ()), spec)
         if atr_d is None:
             continue
-        first = opening_bar(bars_by_sym.get(sym, ()), date)
+        first = opening_bar(bars_by_sym.get(sym, ()), date, spec)
         if first is None:
             continue
         rv = opening_rvol(first, history_profiles.get(sym, ()), bar_minutes, spec)
@@ -161,7 +185,7 @@ def day_trades(date: str, close_hhmm: str, candidates: Sequence[str], bars_by_sy
         hs_in, sp_in = half_spread(quote_fn(sym, t["entry_ts"]), spec)
         hs_out, sp_out = half_spread(quote_fn(sym, t["exit_ts"] - 300), spec)
         ret = t["side"] * (t["exit_px"] / t["entry_px"] - 1) - hs_in - hs_out - 2 * slip
-        rows.append({"symbol": sym, "setup": "orb5", "direction": t["direction"], "entry_ts": t["entry_ts"],
+        rows.append({"symbol": sym, "setup": spec.setup, "direction": t["direction"], "entry_ts": t["entry_ts"],
                      "entry_px": t["entry_px"], "exit_ts": t["exit_ts"], "exit_px": t["exit_px"], "exit": t["exit"],
                      "ret": ret, "net": ret - 2 * fee, "entry_spread_bps": sp_in, "exit_spread_bps": sp_out,
                      "r": t["side"] * (t["exit_px"] - t["entry_px"]) / t["stop_dist"]})

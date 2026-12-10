@@ -1,4 +1,4 @@
-"""Leave the laptop running unattended: the one-year Alpaca backtest and the forward test, paper only.
+"""Leave the laptop running unattended: an Alpaca backtest (default: the H5 test) and the forward test.
 
 Run it from the project folder and leave the window open:
 
@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 REPO = Path(__file__).resolve().parent.parent
-BACKTEST = "backtest --source alpaca --days 250 --end 2026-06-12 --out runs/bt-alpaca-1y"
+BACKTEST = "backtest --source alpaca --days 250 --end 2025-06-13 --out runs/bt-alpaca-h5"  # the H5 test
 FORWARD = "paper-scanner --mode h2"
 SHARED_PER_MINUTE = 150
 QUICK_EXIT_S = 60.0  # a forward test that ends this fast is failing at start-up (keys, config)

@@ -44,9 +44,11 @@ from . import orb
 from .universe import HistoryProvider, Session, minutes_to_close
 
 AGENT_ARMS = ("current", "scanner", "h2")  # the agent (decider, gate, brackets) trades these
-ARMS = AGENT_ARMS + ("orb",)  # orb: the rule-based opening-range breakout (orb.py, H4)
+ORB_SPECS = {"orb": orb.SPEC, "orb15": orb.SPEC15}  # rule-based opening-range breakouts (orb.py, H4 and H5)
+ARMS = AGENT_ARMS + tuple(ORB_SPECS)
 ARM_TITLES = {"current": "Current (SPY + QQQ)", "scanner": "Scanner watchlist",
-              "h2": "H2: long, 09:25 list, before 12:00", "orb": "H4: opening-range breakout"}
+              "h2": "H2: long, 09:25 list, before 12:00", "orb": "H4: opening-range breakout",
+              "orb15": "H5: 15-minute opening range, range stop"}
 # H2 was fixed in docs/scanner_backtest_results.md before any test of it: the names on the 09:25
 # list with a long bias, long only, new entries before 12:00 New York; otherwise the same logic.
 H2_ENTRY_END = "12:00"
@@ -302,7 +304,7 @@ def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, temp
     accounts = {arm: RiskGuardedBroker(PaperBroker(bs.cash, acfg.costs), RiskLayer(acfg.risk, out / arm))
                 for arm in AGENT_ARMS}
     agents: Dict[str, Dict[str, Agent]] = {arm: {} for arm in AGENT_ARMS}
-    orb_state = {"equity": bs.cash, "trades": []}
+    orb_state = {arm: {"equity": bs.cash, "trades": []} for arm in ORB_SPECS}
     equity_by_day: Dict[str, List[Tuple[str, float]]] = {arm: [] for arm in ARMS}
     names_per_day: Dict[str, List[int]] = {arm: [] for arm in ARMS}
     diagnostics: List[dict] = []
@@ -351,7 +353,8 @@ def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, temp
 
     # 5. report
     trades = {arm: _collect_trades(agents[arm], bs.fee_bps, spread_log[arm]) for arm in AGENT_ARMS}
-    trades["orb"] = sorted(orb_state["trades"], key=lambda r: (r["entry_ts"], r["symbol"]))
+    for arm in ORB_SPECS:
+        trades[arm] = sorted(orb_state[arm]["trades"], key=lambda r: (r["entry_ts"], r["symbol"]))
     report = {
         "period": [test_dates[0], test_dates[-1]], "sessions": len(test_dates),
         "settings": {k: v for k, v in dataclasses.asdict(bs).items() if k != "prefetch"},
@@ -359,7 +362,8 @@ def _run(provider: HistoryProvider, scfg: ScannerConfig, acfg: AgentConfig, temp
         "arms": {arm: {**arm_metrics(trades[arm], equity_by_day[arm], bs.cash, names_per_day[arm], bs.fee_bps),
                        "kill_switch_tripped": accounts[arm].risk.kill_latched if arm in accounts else False}
                  for arm in ARMS},
-        "orb_avg_r": (sum(r["r"] for r in trades["orb"]) / len(trades["orb"])) if trades["orb"] else None,
+        "orb_avg_r": _avg_r(trades["orb"]),
+        "orb15_avg_r": _avg_r(trades["orb15"]),
         "selection": _selection_summary(diagnostics),
         "hypotheses": None,  # filled below
         "spread_at_entry_bps": {arm: _median([r["entry_spread_bps"] for r in trades[arm]]) for arm in ARMS},
@@ -459,6 +463,11 @@ class _Background:
         if self._err is not None:
             raise self._err
         return self._out
+
+
+def _avg_r(rows: List[dict]) -> Optional[float]:
+    """Average result per trade in units of the stop distance (prices only, before costs)."""
+    return sum(r["r"] for r in rows) / len(rows) if rows else None
 
 
 def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, profiles, c15, news_all, provider,
@@ -614,21 +623,22 @@ def _simulate_day(D, session: Session, dates, dd, syms, amap, index, splits, pro
     names_per_day["scanner"].append(len(first_list))
     names_per_day["h2"].append(len(h2_names))
     names_per_day["current"].append(len([s for s in bs.baseline if s in dd]))
-    if orb_state is not None:
-        with sw.part("ORB arm"):
-            orb_dates = dates[max(0, i - orb.SPEC.rvol_days):i]
+    for arm, spec in (ORB_SPECS.items() if orb_state is not None else ()):
+        st = orb_state[arm]
+        with sw.part("ORB arms"):
+            orb_dates = dates[max(0, i - spec.rvol_days):i]
             chosen, rows = orb.day_trades(
                 D, session.close, syms, {s: dd[s].bars for s in syms if s in dd},
                 {s: index[s].before(D, 60) for s in syms if s in index}, splits,
                 {s: [(d, profiles[s][d]) for d in orb_dates if d in profiles.get(s, {})] for s in syms},
                 cfg_pass.bar_minutes, lambda sym, ts: dq.latest(sym, ts, max_age), bs.slippage_pct / 100,
                 bs.fee_bps / 1e4, load_quotes=dq.load,
-                quotes_many=lambda syms, ts: dq.latest_many(syms, ts, max_age))
-            notional = orb.SPEC.position_frac * orb_state["equity"]
-            orb_state["equity"] += sum(notional * r["net"] for r in rows)
-            orb_state["trades"].extend(rows)
-            names_per_day["orb"].append(len(chosen))
-            equity_by_day["orb"].append((D, orb_state["equity"]))
+                quotes_many=lambda syms, ts: dq.latest_many(syms, ts, max_age), spec=spec)
+            notional = spec.position_frac * st["equity"]
+            st["equity"] += sum(notional * r["net"] for r in rows)
+            st["trades"].extend(rows)
+            names_per_day[arm].append(len(chosen))
+            equity_by_day[arm].append((D, st["equity"]))
     for arm in AGENT_ARMS:
         marks = {s: (dd[s].candles15[-1].close if s in dd and dd[s].candles15 else 0.0) for s in agents[arm]}
         equity_by_day[arm].append((D, accounts[arm].broker.equity({k: v for k, v in marks.items() if v})))
@@ -751,7 +761,7 @@ def hypotheses(arms: dict) -> dict:
         ok = t >= VERDICT_T and ns >= VERDICT_MIN_TRADES
         out["H1"] = {"diff_pct": diff, "se_pct": se, "t": t, "trades": [ns, nc],
                      "verdict": "holds" if ok else ("too few trades" if ns < VERDICT_MIN_TRADES else "not shown")}
-    for key, arm in (("H2", "h2"), ("H3", "current"), ("H4", "orb")):
+    for key, arm in (("H2", "h2"), ("H3", "current"), ("H4", "orb"), ("H5", "orb15")):
         if arm not in arms:
             continue
         mh, sh, nh = stat(arms[arm])
@@ -771,8 +781,10 @@ def _hypotheses_lines(r: dict) -> List[str]:
         return []
     lines = ["## Hypotheses fixed before testing (docs/scanner_backtest_results.md)", "",
              f"A hypothesis holds only with t >= {VERDICT_T} (one-sided, about 5%) and at least "
-             f"{VERDICT_MIN_TRADES} trades. Only meaningful on sessions not used to form it "
-             "(anything after 2026-09-10 was used).", ""]
+             f"{VERDICT_MIN_TRADES} trades. Only meaningful on sessions not used to form it: H1 and H2 were "
+             "formed on sessions after 2026-09-10 and H3 on sessions after 2026-06-15; H4 comes from a "
+             "published paper; H5 was formed after seeing 2025-06-16 to 2026-06-12, so it is judged on "
+             "sessions before 2025-06-16.", ""]
     h1 = h.get("H1")
     if h1:
         lines.append(f"- **H1**, scanner beats SPY + QQQ per trade: **{h1['verdict']}**"
@@ -780,14 +792,17 @@ def _hypotheses_lines(r: dict) -> List[str]:
                         f"{h1['trades'][0]} vs {h1['trades'][1]} trades)" if "t" in h1 else ""))
     for key, text in (("H2", "long / 09:25 list / entries before 12:00 makes money per trade"),
                       ("H3", "SPY + QQQ makes money per trade"),
-                      ("H4", "opening-range breakout on stocks in play makes money per trade")):
+                      ("H4", "opening-range breakout on stocks in play makes money per trade"),
+                      ("H5", "15-minute opening-range breakout with the stop at the range's other side "
+                             "makes money per trade")):
         x = h.get(key)
         if x:
             lines.append(f"- **{key}**, {text}: **{x['verdict']}**"
                          + (f" ({x['mean_pct']:+.3f}% ± {x['se_pct']:.3f}%, t {x['t']:.2f}, {x['trades']} trades)"
                             if "t" in x else ""))
-    if r.get("orb_avg_r") is not None:
-        lines.append(f"- H4 average result per trade in units of its stop distance (R): {r['orb_avg_r']:+.3f}")
+    for key, field in (("H4", "orb_avg_r"), ("H5", "orb15_avg_r")):
+        if r.get(field) is not None:
+            lines.append(f"- {key} average result per trade in units of its stop distance (R): {r[field]:+.3f}")
     return lines + [""]
 
 

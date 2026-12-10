@@ -2,7 +2,7 @@
 # Run tradeagent with the keys from ~/.config/tradeagent/env, from the repository folder
 # (so cache/ and runs/ are the repository's). Examples:
 #   deploy/ta backtest --check --source databento
-#   deploy/ta backtest --source alpaca --days 250 --end 2026-06-12 --out runs/bt-alpaca-1y
+#   deploy/ta backtest --source alpaca --days 250 --end 2025-06-13 --out runs/bt-alpaca-h5
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${TRADEAGENT_ENV:-$HOME/.config/tradeagent/env}"

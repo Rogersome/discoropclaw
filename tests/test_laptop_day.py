@@ -114,7 +114,7 @@ def test_status_lines_show_each_logs_latest_line(tmp_path):
 def test_build_jobs_shares_the_alpaca_rate_when_both_run():
     both = LD.build_jobs(LD.BACKTEST, LD.FORWARD, "s", python="py")
     bt, fw = both
-    assert bt.argv[:3] == ["py", "-m", "tradeagent"] and "runs/bt-alpaca-1y" in bt.argv
+    assert bt.argv[:3] == ["py", "-m", "tradeagent"] and "runs/bt-alpaca-h5" in bt.argv
     assert bt.argv[-2:] == ["--alpaca-per-minute", str(LD.SHARED_PER_MINUTE)]
     assert fw.argv == ["py", "-m", "tradeagent", "paper-scanner", "--mode", "h2"] and fw.always
     alone = LD.build_jobs(LD.BACKTEST, None, "s", python="py")

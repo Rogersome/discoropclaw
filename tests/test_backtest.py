@@ -30,7 +30,7 @@ def test_templates_follow_bias():
 def test_backtest_end_to_end(tmp_path):
     p = SyntheticHistory()
     r = _run(tmp_path, p)
-    assert set(r["arms"]) == {"current", "scanner", "h2", "orb"}
+    assert set(r["arms"]) == {"current", "scanner", "h2", "orb", "orb15"}
     assert r["sessions"] == 4
     scans = [json.loads(line) for line in (tmp_path / "scans.jsonl").read_text().splitlines()]
     assert scans and all(s["cutoff"] == s["as_of"] - 15 * 60 for s in scans)
@@ -158,7 +158,7 @@ def test_entries_need_a_tight_recent_quote_and_fills_pay_the_spread(tmp_path):
     import csv
 
     r = _run(tmp_path, SyntheticHistory())
-    rows = [x for x in csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8")) if x["arm"] != "orb"]
+    rows = [x for x in csv.DictReader(open(tmp_path / "trades.csv", encoding="utf-8")) if x["arm"] not in ("orb", "orb15")]
     assert rows and not [x for x in rows if x["symbol"] == "S05"]  # the agent arms check the spread at entry
     assert all(float(x["entry_spread_bps"]) == pytest.approx(4.0, abs=0.01) for x in rows)  # synthetic 0.04% wide
     d = r["data"]
@@ -166,7 +166,7 @@ def test_entries_need_a_tight_recent_quote_and_fills_pay_the_spread(tmp_path):
     assert "half the quoted spread + 0.01% slippage per side" in (tmp_path / "report.md").read_text()
     flat = _run(tmp_path / "flat", SyntheticHistory(), spread_costs=False, entry_spread_check=False)
     assert flat["settings"]["slippage_pct"] == 0.05
-    rows = [x for x in csv.DictReader(open(tmp_path / "flat" / "trades.csv", encoding="utf-8")) if x["arm"] != "orb"]
+    rows = [x for x in csv.DictReader(open(tmp_path / "flat" / "trades.csv", encoding="utf-8")) if x["arm"] not in ("orb", "orb15")]
     assert rows and all(x["entry_spread_bps"] == "" for x in rows)
 
 
@@ -212,7 +212,7 @@ def test_h2_arm_trades_only_long_names_from_the_0925_list_before_noon(tmp_path):
         assert x["direction"] == "long" and (ny_date(ts), x["symbol"]) in longs
         assert ny_minute(ts) < 12 * 60
     assert "## Hypotheses fixed before testing" in (tmp_path / "report.md").read_text()
-    assert set(r["hypotheses"]) == {"H1", "H2", "H3", "H4"}
+    assert set(r["hypotheses"]) == {"H1", "H2", "H3", "H4", "H5"}
 
 
 def test_hypothesis_verdicts():

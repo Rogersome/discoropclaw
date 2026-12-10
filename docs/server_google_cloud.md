@@ -143,7 +143,7 @@ Long runs go inside `tmux`, so they keep going after you close the browser:
 ```bash
 tmux new -s bt
 cd ~/discoropclaw
-deploy/ta backtest --source alpaca --days 250 --end 2026-06-12 --out runs/bt-alpaca-1y
+deploy/ta backtest --source alpaca --days 250 --end 2025-06-13 --out runs/bt-alpaca-h5
 ```
 
 Detach with Ctrl+B then D; come back with `tmux attach -t bt`. `deploy/ta` is
