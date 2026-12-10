@@ -132,3 +132,40 @@ def test_scan_at_end_to_end_on_synthetic_data():
     assert not {"SPY", "QQQ", "XLF", "PINK", "GONE"} & set(res.symbols())
     # S05 has a 0.8% spread: if it was checked it must have been excluded for it
     assert "S05" not in res.symbols()
+
+
+class SlowHTTP:
+    """Answers bar requests for whatever symbols are asked, after `delay` seconds; records start times."""
+
+    def __init__(self, delay):
+        import threading
+
+        self.delay, self.starts, self.lock = delay, [], threading.Lock()
+
+    def get(self, url, params=None, timeout=None):
+        with self.lock:
+            self.starts.append(time.monotonic())
+        time.sleep(self.delay)
+        bars = {s: [{"t": "2026-11-02T05:00:00Z", "o": 1, "h": 2, "l": 0.5, "c": len(s), "v": 100}]
+                for s in params["symbols"].split(",")}
+        return SimpleNamespace(status_code=200, json=lambda: {"bars": bars}, text="", headers={},
+                               raise_for_status=lambda: None)
+
+
+def test_requests_overlap_but_starts_stay_spaced(tmp_path, monkeypatch):
+    """A slow round trip (about a second from Asia) no longer caps the request rate: several are
+    in flight at once, only their starts are spaced, and the result is the same as one at a time."""
+    monkeypatch.setenv("APCA_API_KEY_ID", "k")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "s")
+    syms = [f"S{i:03d}" for i in range(800)]  # 4 groups of 200
+    got = {}
+    for workers in (1, 4):
+        h = AlpacaHistory(tmp_path / f"c{workers}", per_minute=1200, log=lambda *_: None, workers=workers)
+        h.http = SlowHTTP(0.3)
+        t = time.monotonic()
+        got[workers] = h.daily_bars(syms, "2026-11-02", "2026-11-02")
+        got[f"t{workers}"] = time.monotonic() - t
+        gaps = [b - a for a, b in zip(h.http.starts, h.http.starts[1:])]
+        assert len(h.http.starts) == 4 and min(gaps) >= 0.05 - 0.01  # 1200 a minute: starts 0.05 s apart
+    assert got[1] == got[4] and len(got[4]) == 800 and got[4]["S123"][0].close == 4
+    assert got["t4"] < 0.6 * got["t1"]

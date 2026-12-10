@@ -192,7 +192,7 @@ class AlpacaHistory:
 
     def __init__(self, cache_dir: str | Path = "cache/alpaca", feed: str = "sip", bar_minutes: int = 5,
                  timeout_s: float = 30.0, per_minute: int = 180, chunk: int = 100, log: Callable[[str], None] = print,
-                 sip_delay_min: int = 15, symbol_directory: Optional[dict] = None):
+                 sip_delay_min: int = 15, symbol_directory: Optional[dict] = None, workers: int = 4):
         import requests
 
         key, secret = os.environ.get("APCA_API_KEY_ID"), os.environ.get("APCA_API_SECRET_KEY")
@@ -200,6 +200,9 @@ class AlpacaHistory:
             raise ValueError("set APCA_API_KEY_ID and APCA_API_SECRET_KEY (free Alpaca paper account)")
         self.http = requests.Session()
         self.http.headers.update({"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret})
+        adapter = requests.adapters.HTTPAdapter(pool_maxsize=max(10, 2 * workers))
+        self.http.mount("https://", adapter)
+        self.workers = workers
         self.cache = Path(cache_dir)
         self.feed, self.bar_minutes, self.timeout_s, self.chunk = feed, bar_minutes, timeout_s, chunk
         self.min_gap = 60.0 / per_minute
@@ -230,19 +233,22 @@ class AlpacaHistory:
         return self._directory
 
     # -- plumbing
-    def _get(self, url: str, params: dict):
+    def _turn(self) -> None:
+        """Wait for this request's start slot. Only the starts are spaced (per_minute); the requests
+        themselves may overlap, so a slow round trip (about a second from Asia) does not cap the rate."""
         with self._lock:
-            return self._get_locked(url, params)
+            now = time.time()
+            start = max(now, self._last + self.min_gap)
+            self._last = start
+            self.calls += 1
+        if start > now:
+            time.sleep(start - now)
 
-    def _get_locked(self, url: str, params: dict):
+    def _get(self, url: str, params: dict):
         import requests
 
         for attempt in range(6):
-            wait = self._last + self.min_gap - time.time()
-            if wait > 0:
-                time.sleep(wait)
-            self._last = time.time()
-            self.calls += 1
+            self._turn()
             try:
                 r = self.http.get(url, params=params, timeout=self.timeout_s)
             except (requests.ConnectionError, requests.Timeout):
@@ -296,11 +302,18 @@ class AlpacaHistory:
                 return json.load(f)
         data = fetch()
         if keep:
+            import threading
+
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
+            tmp = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")  # threads may fetch the same key
             with gzip.open(tmp, "wt", encoding="utf-8") as f:
                 json.dump(data, f)
-            tmp.replace(path)
+            try:
+                tmp.replace(path)
+            except OSError:  # Windows: another thread is reading or has just written the same file
+                tmp.unlink(missing_ok=True)
+                if not path.exists():
+                    raise
         return data
 
     def _paged_symbols(self, url: str, params: dict, key: str):
@@ -335,6 +348,16 @@ class AlpacaHistory:
                     else:
                         merged[k] = v
             return merged
+
+    def _map(self, fn: Callable, items: list) -> list:
+        """fn over items with up to `workers` requests in flight; results in the order of items, so
+        everything built from them is the same as one at a time."""
+        if self.workers <= 1 or len(items) <= 1:
+            return [fn(x) for x in items]
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as ex:
+            return list(ex.map(fn, items))
 
     def _chunks(self, symbols: Sequence[str], n: Optional[int] = None):
         n = n or self.chunk
@@ -380,15 +403,17 @@ class AlpacaHistory:
         # through the end of `end` (New York), but never into the window the plan may not read
         end_ts = int(min(ny_ts(end, "23:59") + 59 if len(end) == 10 else parse_utc(end), self._latest_allowed()))
         end_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end_ts))
-        for i, chunk in enumerate(chunks):
+        def fetch(chunk):
             params = {"symbols": ",".join(chunk), "timeframe": "1Day", "start": start, "end": end_iso,
                       "adjustment": "raw", "feed": self.feed, "limit": 10000}
-            raw = self._cached("daily", params,
-                               lambda p=params: self._paged_symbols(f"{DATA}/v2/stocks/bars", p, "bars"),
-                               keep=self._final(end_ts))
-            out.update(parse_daily(raw))
-            if (i + 1) % 10 == 0:
-                self.log(f"  daily bars: {i + 1}/{len(chunks)} symbol groups")
+            return self._cached("daily", params,
+                                lambda: self._paged_symbols(f"{DATA}/v2/stocks/bars", params, "bars"),
+                                keep=self._final(end_ts))
+        for i in range(0, len(chunks), 10):  # in groups of 10, to report progress
+            for raw in self._map(fetch, chunks[i:i + 10]):
+                out.update(parse_daily(raw))
+            if i + 10 <= len(chunks):
+                self.log(f"  daily bars: {i + 10}/{len(chunks)} symbol groups")
         return out
 
     def day_data(self, symbols: Sequence[str], date: str) -> Dict[str, DayData]:
@@ -399,14 +424,17 @@ class AlpacaHistory:
         if end <= start:  # nothing this plan may read yet
             return {sym: to_day_data([], date, self.bar_minutes, session) for sym in symbols}
         iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
-        for chunk in self._chunks(symbols):
+        def load(chunk):
             params = {"symbols": ",".join(chunk), "timeframe": f"{self.bar_minutes}Min", "start": iso(start),
                       "end": iso(end), "adjustment": "raw", "feed": self.feed, "limit": 10000}
 
-            def fetch(p=params):
-                bars = parse_intraday(self._paged_symbols(f"{DATA}/v2/stocks/bars", p, "bars"), self.bar_minutes)
+            def fetch():
+                bars = parse_intraday(self._paged_symbols(f"{DATA}/v2/stocks/bars", params, "bars"),
+                                      self.bar_minutes)
                 return {s: [[c.ts_open, c.open, c.high, c.low, c.close, c.volume] for c in bs] for s, bs in bars.items()}
-            raw = self._cached("intraday", params, fetch, keep=self._final(end))
+            return self._cached("intraday", params, fetch, keep=self._final(end))
+        chunks = list(self._chunks(symbols))
+        for chunk, raw in zip(chunks, self._map(load, chunks)):
             for sym in chunk:
                 rows = raw.get(sym) or []
                 bars = [Candle(int(r[0]), int(r[0]) + self.bar_minutes * 60, r[1], r[2], r[3], r[4], r[5]) for r in rows]
@@ -427,13 +455,15 @@ class AlpacaHistory:
         for window in self.QUOTE_WINDOWS_S:
             if not missing:
                 break
-            for chunk in self._chunks(missing, 50):
+            def load(chunk, window=window):
                 params = {"symbols": ",".join(chunk), "start": iso(end - window), "end": iso(end),
                           "limit": 10000, "sort": "desc", "feed": self.feed}
-                raw = self._cached("quotes_batch", params,
-                                   lambda p=params: {"quotes": self._paged_symbols(f"{DATA}/v2/stocks/quotes", p,
-                                                                                   "quotes")},
-                                   keep=self._final(ts))
+                return self._cached("quotes_batch", params,
+                                    lambda: {"quotes": self._paged_symbols(f"{DATA}/v2/stocks/quotes", params,
+                                                                           "quotes")},
+                                    keep=self._final(ts))
+            chunks = list(self._chunks(missing, 50))
+            for chunk, raw in zip(chunks, self._map(load, chunks)):
                 for sym in chunk:
                     out[sym] = parse_best_quote(raw, sym) if self.feed == "sip" else parse_latest_quote(raw, sym)
             missing = [s for s in missing if out[s] is None]
